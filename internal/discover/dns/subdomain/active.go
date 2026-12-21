@@ -2,6 +2,7 @@ package subdomain
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net"
 	"sort"
@@ -57,6 +58,7 @@ func getSubdomainsActive(ctx context.Context, domain string, subdomainList []str
 		ctx, cancel = context.WithTimeout(ctx, time.Duration(timeout)*time.Minute)
 		defer cancel()
 	}
+	ctx = withResolverHealth(ctx)
 	ctx, closePool := utils.WithDNSConnectionPool(ctx)
 	defer closePool()
 	rawResolvers := normalizeRawResolvers(dnsServerAddresses)
@@ -78,12 +80,20 @@ func getSubdomainsActive(ctx context.Context, domain string, subdomainList []str
 	}
 	log.Info("Generating base permutations", svc1log.SafeParam("domain", domain))
 	basePermutations := generatePermutations([]string{domain}, subdomainList)
-	validBaseSubdomains := testPermutations(ctx, basePermutations, resolvers, semaphore, &wg, subdomainsMutex, subdomainsSet, &subdomains, 1, recursiveDepth, sleep, rawResolvers)
+	validBaseSubdomains, err := testPermutations(ctx, basePermutations, resolvers, semaphore, &wg, subdomainsMutex, subdomainsSet, &subdomains, 1, recursiveDepth, sleep, rawResolvers)
+
+	var discoveryErrors []error
+	if err != nil {
+		discoveryErrors = append(discoveryErrors, err)
+	}
 
 	// For each subsequent depth, only build on valid subdomains from previous iteration
 	log.Info("Starting subdomain discovery", svc1log.SafeParam("base_subdomain count", len(validBaseSubdomains)))
 	currentDepthSubdomains := validBaseSubdomains
 	for depth := 2; depth <= recursiveDepth; depth++ {
+		if ctx.Err() != nil {
+			break
+		}
 		if len(currentDepthSubdomains) == 0 {
 			break // No valid subdomains to build on
 		}
@@ -119,14 +129,20 @@ func getSubdomainsActive(ctx context.Context, domain string, subdomainList []str
 		}
 
 		newPermutations := generatePermutations(validSubdomains, subdomainList)
-		currentDepthSubdomains = testPermutations(ctx, newPermutations, resolvers, semaphore, &wg, subdomainsMutex, subdomainsSet, &subdomains, depth, recursiveDepth, sleep, rawResolvers)
+		currentDepthSubdomains, err = testPermutations(ctx, newPermutations, resolvers, semaphore, &wg, subdomainsMutex, subdomainsSet, &subdomains, depth, recursiveDepth, sleep, rawResolvers)
+		if err != nil {
+			discoveryErrors = append(discoveryErrors, err)
+		}
 	}
 
 	sort.Strings(subdomains)
 	if recursiveWildcardFailures > 0 {
-		return subdomains, fmt.Errorf("skipped %d recursive subdomain branches after inconclusive wildcard detection; results may be incomplete: %w", recursiveWildcardFailures, recursiveWildcardErr)
+		discoveryErrors = append(discoveryErrors, fmt.Errorf("skipped %d recursive subdomain branches after inconclusive wildcard detection; results may be incomplete: %w", recursiveWildcardFailures, recursiveWildcardErr))
 	}
-	return subdomains, nil
+	if ctx.Err() != nil {
+		discoveryErrors = append(discoveryErrors, ctx.Err())
+	}
+	return subdomains, errors.Join(discoveryErrors...)
 }
 
 func detectWildcardDNSProfileCached(ctx context.Context, domain string, wildcardChecks int, rawResolvers []string, wildcardProfileCache map[string]wildcardDNSProfile) (wildcardDNSProfile, error) {
@@ -155,7 +171,8 @@ func detectWildcardDNSProfileCached(ctx context.Context, domain string, wildcard
 
 // testPermutations concurrently tests a list of subdomain permutations for DNS resolution.
 // Uses a semaphore to limit concurrency and mutexes to protect shared state.
-func testPermutations(ctx context.Context, permutations []string, resolvers []*net.Resolver, semaphore chan struct{}, wg *sync.WaitGroup, subdomainsMutex *sync.Mutex, subdomainsSet map[string]struct{}, subdomains *[]string, depth int, maxDepth int, sleep int, rawResolvers []string) []string {
+func testPermutations(ctx context.Context, permutations []string, resolvers []*net.Resolver, semaphore chan struct{}, wg *sync.WaitGroup, subdomainsMutex *sync.Mutex, subdomainsSet map[string]struct{}, subdomains *[]string, depth int, maxDepth int, sleep int, rawResolvers []string) ([]string, error) {
+	ctx = withResolverHealth(ctx)
 	log := svc1log.FromContext(ctx)
 	var validSubdomains []string
 	validSubdomainsMutex := &sync.Mutex{}
@@ -163,6 +180,9 @@ func testPermutations(ctx context.Context, permutations []string, resolvers []*n
 	totalPermutations := len(permutations)
 	var completedCount int64
 	var resolverIndex int64 // For round robin resolver selection
+	var unresolved atomic.Int64
+	var firstFailure error
+	var failureOnce sync.Once
 
 	for _, testSubdomain := range permutations {
 		wg.Add(1)
@@ -177,47 +197,14 @@ func testPermutations(ctx context.Context, permutations []string, resolvers []*n
 				return
 			}
 
-			// Round robin resolver selection
-			currentIndex := atomic.AddInt64(&resolverIndex, 1) - 1
-			resolverIdx := currentIndex % int64(len(resolvers))
-			resolver := resolvers[resolverIdx]
-
-			// Round robin CNAME server selection (may differ in length from resolvers
-			// when system defaults are used)
-			rawResolverIdx := currentIndex % int64(len(rawResolvers))
-			rawResolver := rawResolvers[rawResolverIdx]
-
-			// Only custom resolvers use the socket pool. System lookups retain
-			// the worker limit above instead of waiting on unrelated pool slots.
-			// For pooled lookups, wait before DNS attempt deadlines start and
-			// keep capacity reserved through the CNAME fallback.
-			releaseLookup := func() {}
-			if resolver.Dial != nil {
-				var err error
-				releaseLookup, err = utils.AcquireDNSLookupCapacity(ctx, rawResolver)
-				if err != nil {
-					return
-				}
-			}
-
-			// Capture DNS work only, excluding time waiting for capacity.
 			start := time.Now()
-			_, err := resolver.LookupHost(ctx, utils.AbsoluteLookupName(testSubdomain))
-			// If LookupHost fails (no A/AAAA record), check for CNAME records
-			// via a raw DNS query. Go's net.LookupCNAME follows the CNAME chain
-			// and fails if the target doesn't resolve, so it can't detect dangling
-			// CNAMEs. Dangling CNAMEs are valid discoveries and can indicate
-			// subdomain takeover vulnerabilities.
-			// Only attempt CNAME detection on a definitive NXDOMAIN — SERVFAIL,
-			// timeouts, and other transient errors must not trigger the CNAME path.
-			if err != nil && isDNSNotFound(err) {
-				cnameTargets := lookupCNAMEsContext(ctx, testSubdomain, rawResolver)
-				if len(cnameTargets) > 0 {
-					err = nil
-				}
-			}
+			index := int(atomic.AddInt64(&resolverIndex, 1) - 1)
+			err := lookupWithFailover(ctx, testSubdomain, resolvers, rawResolvers, index)
 			duration := time.Since(start)
-			releaseLookup()
+			if err != nil && !isDNSNotFound(err) {
+				unresolved.Add(1)
+				failureOnce.Do(func() { firstFailure = err })
+			}
 
 			// Apply sleep delay if configured (in milliseconds)
 			if sleep > 0 {
@@ -263,12 +250,18 @@ func testPermutations(ctx context.Context, permutations []string, resolvers []*n
 	}
 
 	wg.Wait()
-	return validSubdomains
+	if ctx.Err() != nil {
+		return validSubdomains, ctx.Err()
+	}
+	if firstFailure != nil {
+		return validSubdomains, fmt.Errorf("DNS discovery incomplete: %d candidates unresolved: %w", unresolved.Load(), firstFailure)
+	}
+	return validSubdomains, nil
 }
 
-func lookupCNAMEsContext(ctx context.Context, subdomain string, server string) []string {
+func lookupCNAMEsContext(ctx context.Context, subdomain string, server string) ([]string, error) {
 	if server == "" {
-		return nil
+		return nil, nil
 	}
 
 	msg := new(dns.Msg)
@@ -276,8 +269,14 @@ func lookupCNAMEsContext(ctx context.Context, subdomain string, server string) [
 	msg.RecursionDesired = true
 
 	resp, err := exchangeDNSWithFallbackContext(ctx, msg, server)
-	if err != nil || resp == nil {
-		return nil
+	if err != nil {
+		return nil, err
+	}
+	if resp == nil {
+		return nil, fmt.Errorf("DNS CNAME query returned no response")
+	}
+	if resp.Truncated || (resp.Rcode != dns.RcodeSuccess && resp.Rcode != dns.RcodeNameError) {
+		return nil, fmt.Errorf("DNS CNAME query failed: rcode=%s truncated=%t", dns.RcodeToString[resp.Rcode], resp.Truncated)
 	}
 
 	targets := []string{}
@@ -286,17 +285,19 @@ func lookupCNAMEsContext(ctx context.Context, subdomain string, server string) [
 			targets = append(targets, normalizeDNSName(cname.Target))
 		}
 	}
-	return targets
+	return targets, nil
 }
 
 func exchangeDNSWithFallbackContext(ctx context.Context, msg *dns.Msg, server string) (*dns.Msg, error) {
-	udpClient := &dns.Client{Net: "udp", Timeout: 5 * time.Second}
+	udpCtx, cancelUDP := context.WithTimeout(ctx, resolverUDPTimeout)
+	udpClient := &dns.Client{Net: "udp", Timeout: resolverUDPTimeout}
 	var resp *dns.Msg
-	conn, err := utils.DialDNSContext(ctx, "udp", server)
+	conn, err := utils.DialDNSContext(udpCtx, "udp", server)
 	if err == nil {
-		resp, _, err = udpClient.ExchangeWithConnContext(ctx, msg, &dns.Conn{Conn: conn})
+		resp, _, err = udpClient.ExchangeWithConnContext(udpCtx, msg, &dns.Conn{Conn: conn})
 		_ = conn.Close()
 	}
+	cancelUDP()
 	if err == nil && resp != nil && !resp.Truncated {
 		return resp, nil
 	}
@@ -304,7 +305,7 @@ func exchangeDNSWithFallbackContext(ctx context.Context, msg *dns.Msg, server st
 		return nil, ctx.Err()
 	}
 
-	tcpClient := &dns.Client{Net: "tcp", Timeout: 5 * time.Second}
+	tcpClient := &dns.Client{Net: "tcp", Timeout: resolverAttemptTimeout}
 	tcpResp, _, tcpErr := tcpClient.ExchangeContext(ctx, msg, server)
 	if tcpErr == nil {
 		return tcpResp, nil

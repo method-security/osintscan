@@ -82,6 +82,7 @@ func (s wildcardDetectionStats) log(log svc1log.Logger, domain string, status st
 
 func detectWildcardDNSProfileWithResolvers(ctx context.Context, domain string, wildcardChecks int, rawResolvers []string) (wildcardDNSProfile, error) {
 	log := svc1log.FromContext(ctx)
+	ctx = withResolverHealth(ctx)
 	profile := newWildcardDNSProfile()
 	rawResolvers = nonEmptyRawResolvers(rawResolvers)
 	if wildcardChecks <= 0 {
@@ -118,7 +119,21 @@ func detectWildcardDNSProfileWithResolvers(ctx context.Context, domain string, w
 
 		resolverOutcomes := make([]wildcardProbeOutcome, 0, len(rawResolvers))
 		for resolverIndex, rawResolver := range rawResolvers {
+			if !resolverAvailable(ctx, rawResolver) {
+				continue
+			}
 			outcome, resolverProfile, probeErr := probeWildcardDNSResolver(ctx, randomSubdomain, rawResolver, &stats)
+			if ctx.Err() != nil {
+				return profile, ctx.Err()
+			}
+			if outcome.unknownDueOnlyToResolverFailure {
+				if probeErr == nil {
+					probeErr = fmt.Errorf("wildcard resolver unavailable")
+				}
+				failResolver(ctx, rawResolver, probeErr)
+			} else if !outcome.degradedByResolverFailures {
+				resolverSucceeded(ctx, rawResolver)
+			}
 			resolverOutcomes = append(resolverOutcomes, outcome)
 			mergeWildcardDNSProfile(&profile, resolverProfile)
 			if probeErr != nil && firstUnknownErr == nil {
@@ -147,6 +162,9 @@ func detectWildcardDNSProfileWithResolvers(ctx context.Context, domain string, w
 			}
 		}
 
+		if len(resolverOutcomes) == 0 {
+			return profile, fmt.Errorf("wildcard DNS detection inconclusive: no usable DNS resolvers")
+		}
 		if hasWildcardResolverDisagreement(resolverOutcomes) {
 			stats.resolverDisagreements++
 		}
@@ -255,6 +273,8 @@ func probeWildcardDNSResolver(ctx context.Context, host string, rawResolver stri
 }
 
 func queryWildcardDNSRecord(ctx context.Context, host string, rawResolver string, questionType uint16) (wildcardProbeStatus, wildcardDNSProfile, bool, bool, error) {
+	ctx, cancel := context.WithTimeout(ctx, resolverExchangeTimeout)
+	defer cancel()
 	profile := newWildcardDNSProfile()
 	msg := new(dns.Msg)
 	msg.SetQuestion(dns.Fqdn(host), questionType)
