@@ -299,6 +299,16 @@ osintscan discover dns subdomain [command]
 
 Actively discover subdomains using brute-force techniques with wordlists.
 
+When multiple custom DNS resolvers are configured, transport errors, timeouts,
+and server failures retry the same candidate against another available resolver.
+Each resolver attempt is limited to five seconds, excluding time waiting for
+local connection capacity. Resolvers with three consecutive failures are skipped for 30 seconds,
+including during wildcard checks and recursive depths. Successful responses reset
+the failure count, and a new scan starts with the full resolver list. Valid negative answers are not treated
+as resolver failures, and dangling CNAME discovery is preserved. If no resolver
+can finish a candidate lookup, the report includes an incomplete-discovery error
+and retains any subdomains already found.
+
 ###### Usage
 ```bash
 osintscan discover dns subdomain active --domain example.com --wordlist-size small

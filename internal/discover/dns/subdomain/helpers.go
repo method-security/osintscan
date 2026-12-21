@@ -82,6 +82,7 @@ func (s wildcardDetectionStats) log(log svc1log.Logger, domain string, status st
 
 func detectWildcardDNSProfileWithResolvers(ctx context.Context, domain string, wildcardChecks int, rawResolvers []string) (wildcardDNSProfile, error) {
 	log := svc1log.FromContext(ctx)
+	ctx = withResolverHealth(ctx)
 	profile := newWildcardDNSProfile()
 	rawResolvers = nonEmptyRawResolvers(rawResolvers)
 	if wildcardChecks <= 0 {
@@ -118,7 +119,23 @@ func detectWildcardDNSProfileWithResolvers(ctx context.Context, domain string, w
 
 		resolverOutcomes := make([]wildcardProbeOutcome, 0, len(rawResolvers))
 		for resolverIndex, rawResolver := range rawResolvers {
-			outcome, resolverProfile, probeErr := probeWildcardDNSResolver(ctx, randomSubdomain, rawResolver, &stats)
+			if !resolverAvailable(ctx, rawResolver) {
+				continue
+			}
+			attempt, cancel := context.WithTimeout(ctx, resolverAttemptTimeout)
+			outcome, resolverProfile, probeErr := probeWildcardDNSResolver(attempt, randomSubdomain, rawResolver, &stats)
+			cancel()
+			if ctx.Err() != nil {
+				return profile, ctx.Err()
+			}
+			if outcome.unknownDueOnlyToResolverFailure {
+				if probeErr == nil {
+					probeErr = fmt.Errorf("wildcard resolver unavailable")
+				}
+				failResolver(ctx, rawResolver, probeErr)
+			} else if !outcome.degradedByResolverFailures {
+				resolverSucceeded(ctx, rawResolver)
+			}
 			resolverOutcomes = append(resolverOutcomes, outcome)
 			mergeWildcardDNSProfile(&profile, resolverProfile)
 			if probeErr != nil && firstUnknownErr == nil {
@@ -147,6 +164,9 @@ func detectWildcardDNSProfileWithResolvers(ctx context.Context, domain string, w
 			}
 		}
 
+		if len(resolverOutcomes) == 0 {
+			return profile, fmt.Errorf("wildcard DNS detection inconclusive: no usable DNS resolvers")
+		}
 		if hasWildcardResolverDisagreement(resolverOutcomes) {
 			stats.resolverDisagreements++
 		}
