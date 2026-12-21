@@ -43,7 +43,7 @@ func (p *dnsSocketPool) close() {
 	}
 }
 
-// AcquireDNSLookupCapacity waits before address lookup starts its per-attempt
+// AcquireDNSLookupCapacity waits before LookupHost starts its per-attempt
 // timeout. Each admitted candidate may issue A and AAAA queries concurrently.
 // Hold the permit through any CNAME fallback. Wildcard probes run between
 // candidate batches, so they do not compete with these admitted lookups.

@@ -40,10 +40,7 @@ func TestSystemResolverBypassesPoolAdmission(t *testing.T) {
 			var wg sync.WaitGroup
 			var mu sync.Mutex
 			var subdomains []string
-			found, err := testPermutations(ctx, candidates, resolvers, make(chan struct{}, 8), &wg, &mu, map[string]struct{}{}, &subdomains, 1, 1, 0, []string{rawResolver})
-			if err != nil {
-				t.Fatal(err)
-			}
+			found := testPermutations(ctx, candidates, resolvers, make(chan struct{}, 8), &wg, &mu, map[string]struct{}{}, &subdomains, 1, 1, 0, []string{rawResolver})
 			if len(found) != len(candidates) {
 				t.Fatalf("system resolver was blocked by pool admission: found %d of %d candidates (context: %v)", len(found), len(candidates), ctx.Err())
 			}
