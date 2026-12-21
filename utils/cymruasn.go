@@ -51,15 +51,7 @@ func IPASNLookupDetailed(ctx context.Context, ip string) (*utilsfern.CymruAsnRes
 	log.Debug("Performing Cymru ASN lookup", svc1log.SafeParam("ip", ip), svc1log.SafeParam("query_domain", queryDomain))
 
 	// Create a resolver with reasonable timeout
-	resolver := &net.Resolver{
-		PreferGo: true,
-		Dial: func(ctx context.Context, network, address string) (net.Conn, error) {
-			d := net.Dialer{
-				Timeout: 5 * time.Second,
-			}
-			return d.DialContext(ctx, network, address)
-		},
-	}
+	resolver := NewFailoverResolver(ctx, nil)
 
 	// Perform TXT record lookup
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
@@ -248,18 +240,10 @@ func GetASNDescription(ctx context.Context, asn string, timeout ...time.Duration
 	log.Debug("Looking up ASN description", svc1log.SafeParam("asn", normalizedASN), svc1log.SafeParam("query_domain", queryDomain))
 
 	// Create a resolver with reasonable timeout
-	resolver := &net.Resolver{
-		PreferGo: true,
-		Dial: func(ctx context.Context, network, address string) (net.Conn, error) {
-			d := net.Dialer{
-				Timeout: actualTimeout * time.Second,
-			}
-			return d.DialContext(ctx, network, address)
-		},
-	}
+	resolver := NewFailoverResolver(ctx, nil)
 
 	// Perform TXT record lookup
-	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	ctx, cancel := context.WithTimeout(ctx, actualTimeout)
 	defer cancel()
 
 	records, err := resolver.LookupTXT(ctx, queryDomain)
@@ -319,15 +303,7 @@ func IPASNLookupMultiple(ctx context.Context, ip string) ([]string, error) {
 	log.Debug("Performing multi-ASN Cymru lookup", svc1log.SafeParam("ip", ip), svc1log.SafeParam("query_domain", queryDomain))
 
 	// Create resolver
-	resolver := &net.Resolver{
-		PreferGo: true,
-		Dial: func(ctx context.Context, network, address string) (net.Conn, error) {
-			d := net.Dialer{
-				Timeout: 5 * time.Second,
-			}
-			return d.DialContext(ctx, network, address)
-		},
-	}
+	resolver := NewFailoverResolver(ctx, nil)
 
 	// Perform TXT record lookup
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)

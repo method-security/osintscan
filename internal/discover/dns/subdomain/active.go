@@ -289,8 +289,8 @@ func lookupCNAMEsContext(ctx context.Context, subdomain string, server string) (
 }
 
 func exchangeDNSWithFallbackContext(ctx context.Context, msg *dns.Msg, server string) (*dns.Msg, error) {
-	udpCtx, cancelUDP := context.WithTimeout(ctx, resolverUDPTimeout)
-	udpClient := &dns.Client{Net: "udp", Timeout: resolverUDPTimeout}
+	udpCtx, cancelUDP := context.WithTimeout(ctx, resolverTransportTimeout)
+	udpClient := &dns.Client{Net: "udp", Timeout: resolverTransportTimeout}
 	var resp *dns.Msg
 	conn, err := utils.DialDNSContext(udpCtx, "udp", server)
 	if err == nil {
@@ -305,7 +305,7 @@ func exchangeDNSWithFallbackContext(ctx context.Context, msg *dns.Msg, server st
 		return nil, ctx.Err()
 	}
 
-	tcpClient := &dns.Client{Net: "tcp", Timeout: resolverAttemptTimeout}
+	tcpClient := &dns.Client{Net: "tcp", Timeout: resolverTransportTimeout}
 	tcpResp, _, tcpErr := tcpClient.ExchangeContext(ctx, msg, server)
 	if tcpErr == nil {
 		return tcpResp, nil

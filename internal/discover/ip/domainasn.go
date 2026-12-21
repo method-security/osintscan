@@ -3,7 +3,6 @@ package ip
 import (
 	"context"
 	"fmt"
-	"net"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -65,10 +64,9 @@ func performConcurrentLookups(ctx context.Context, ips []string, dnsResolvers []
 	semaphore := make(chan struct{}, maxWorkers)
 	var wg sync.WaitGroup
 	var completedCount int64
-	var resolverIndex int64
 
 	// Create resolvers
-	resolvers := utils.GetResolvers(dnsResolvers, log)
+	resolver := utils.NewFailoverResolver(ctx, dnsResolvers)
 
 	for _, ip := range ips {
 		wg.Add(1)
@@ -82,11 +80,6 @@ func performConcurrentLookups(ctx context.Context, ips []string, dnsResolvers []
 			case <-ctx.Done():
 				return
 			}
-
-			// Use round robin for resolver selection
-			currentIndex := atomic.AddInt64(&resolverIndex, 1) - 1
-			resolverIdx := currentIndex % int64(len(resolvers))
-			resolver := resolvers[resolverIdx]
 
 			// Perform lookups
 			lookup := performSingleLookup(ctx, ip, resolver)
@@ -109,7 +102,7 @@ func performConcurrentLookups(ctx context.Context, ips []string, dnsResolvers []
 }
 
 // performSingleLookup performs reverse DNS and ASN lookup for a single IP
-func performSingleLookup(ctx context.Context, ip string, resolver *net.Resolver) *ipfern.LookupDetails {
+func performSingleLookup(ctx context.Context, ip string, resolver utils.DNSResolver) *ipfern.LookupDetails {
 	lookup := &ipfern.LookupDetails{
 		IpAddress: ip,
 	}
@@ -128,7 +121,7 @@ func performSingleLookup(ctx context.Context, ip string, resolver *net.Resolver)
 }
 
 // performReverseDNSLookup performs reverse DNS lookup for an IP, returning all PTR records
-func performReverseDNSLookup(ctx context.Context, ip string, resolver *net.Resolver) []string {
+func performReverseDNSLookup(ctx context.Context, ip string, resolver utils.DNSResolver) []string {
 	names, err := resolver.LookupAddr(ctx, ip)
 	if err != nil || len(names) == 0 {
 		return nil

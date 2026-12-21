@@ -3,7 +3,6 @@ package dns
 import (
 	// Standard
 	"context"
-	"math/rand"
 	"net"
 
 	// Generated
@@ -50,9 +49,7 @@ func getLookups(ctx context.Context, domain string, dnsResolvers []string) ([]*d
 	log := svc1log.FromContext(ctx)
 	errors := []string{}
 
-	resolvers := utils.GetResolvers(dnsResolvers, log)
-	resolverIndex := rand.Intn(len(resolvers))
-	resolver := resolvers[resolverIndex]
+	resolver := utils.NewFailoverResolver(ctx, dnsResolvers)
 
 	log.Debug("Performing DNS lookup",
 		svc1log.SafeParam("domain", domain))

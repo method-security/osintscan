@@ -4,87 +4,26 @@ import (
 	"context"
 	"fmt"
 	"net"
-	"sync"
 	"time"
 
 	"github.com/Method-Security/osintscan/utils"
-	"github.com/palantir/witchcraft-go-logging/wlog/svclog/svc1log"
 )
 
 const (
-	resolverAttemptTimeout   = 10 * time.Second
-	resolverUDPTimeout       = resolverAttemptTimeout
-	resolverExchangeTimeout  = 2 * resolverAttemptTimeout
-	resolverFailureThreshold = 3
+	resolverAttemptTimeout   = utils.DNSAttemptTimeout
+	resolverTransportTimeout = 10 * time.Second
+	resolverExchangeTimeout  = 2 * resolverTransportTimeout
+	resolverFailureThreshold = utils.DNSResolverFailureThreshold
 )
 
-type resolverHealthKey struct{}
-type resolverFailure struct {
-	consecutive int
-}
-
-// Health is scoped to one scan, including wildcard checks and recursive depths.
-// Three consecutive failures remove a resolver for the rest of this scan.
-type resolverHealth struct {
-	mu     sync.Mutex
-	failed map[string]resolverFailure
-}
-
-func withResolverHealth(ctx context.Context) context.Context {
-	if _, ok := ctx.Value(resolverHealthKey{}).(*resolverHealth); ok {
-		return ctx
-	}
-	return context.WithValue(ctx, resolverHealthKey{}, &resolverHealth{failed: make(map[string]resolverFailure)})
-}
-
+func withResolverHealth(ctx context.Context) context.Context { return utils.WithDNSResolverHealth(ctx) }
 func resolverAvailable(ctx context.Context, address string) bool {
-	h, ok := ctx.Value(resolverHealthKey{}).(*resolverHealth)
-	if !ok {
-		return true
-	}
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	address = utils.NormalizeDNSAddress(address)
-	return h.failed[address].consecutive < resolverFailureThreshold
+	return utils.DNSResolverAvailable(ctx, address)
 }
-
 func failResolver(ctx context.Context, address string, err error) {
-	if ctx.Err() != nil {
-		return
-	}
-	h, ok := ctx.Value(resolverHealthKey{}).(*resolverHealth)
-	if !ok {
-		return
-	}
-	address = utils.NormalizeDNSAddress(address)
-	h.mu.Lock()
-	state := h.failed[address]
-	if state.consecutive >= resolverFailureThreshold {
-		h.mu.Unlock()
-		return
-	}
-	state.consecutive++
-	h.failed[address] = state
-	h.mu.Unlock()
-	if state.consecutive == resolverFailureThreshold {
-		svc1log.FromContext(ctx).Warn("Removing DNS resolver for the rest of this scan after repeated failures",
-			svc1log.SafeParam("resolver", address), svc1log.SafeParam("error", err.Error()))
-	}
+	utils.DNSResolverFailed(ctx, address, err)
 }
-
-func resolverSucceeded(ctx context.Context, address string) {
-	h, ok := ctx.Value(resolverHealthKey{}).(*resolverHealth)
-	if !ok {
-		return
-	}
-	h.mu.Lock()
-	address = utils.NormalizeDNSAddress(address)
-	// An already-running successful lookup must not re-enable a removed resolver.
-	if h.failed[address].consecutive < resolverFailureThreshold {
-		delete(h.failed, address)
-	}
-	h.mu.Unlock()
-}
+func resolverSucceeded(ctx context.Context, address string) { utils.DNSResolverSucceeded(ctx, address) }
 
 // Retry the same candidate on another resolver for transport/server failures.
 // NXDOMAIN remains a conclusive negative (with the existing dangling-CNAME check).
@@ -114,12 +53,7 @@ func lookupWithFailover(ctx context.Context, host string, resolvers []*net.Resol
 			}
 		}
 		attempt, cancel := context.WithTimeout(ctx, resolverAttemptTimeout)
-		var err error
-		if resolver.Dial == nil {
-			_, err = resolver.LookupHost(attempt, utils.AbsoluteLookupName(host))
-		} else {
-			err = lookupCustomAddresses(attempt, host, address)
-		}
+		_, err := resolver.LookupHost(attempt, utils.AbsoluteLookupName(host))
 		cancel()
 		if isDNSNotFound(err) {
 			// Record the successful negative response before the separate CNAME

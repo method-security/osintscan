@@ -7,7 +7,6 @@ package discover
 import (
 	"context"
 	"fmt"
-	"net"
 	"strings"
 	"time"
 
@@ -28,6 +27,7 @@ const (
 
 // DiscoverIdp probes public endpoints to identify identity providers for a domain.
 func DiscoverIdp(ctx context.Context, config *idpfern.DiscoverIdpConfig) (*idpfern.DiscoverIdpReport, error) {
+	ctx = utils.WithDNSResolverHealth(ctx)
 	log := svc1log.FromContext(ctx)
 	errors := []string{}
 
@@ -298,7 +298,7 @@ func mapAzureFederationStatus(namespaceType string) idpfern.FederationStatus {
 }
 
 func checkTeamsSRV(ctx context.Context, domain string, timeout time.Duration) (bool, *string) {
-	resolver := &net.Resolver{}
+	resolver := utils.NewFailoverResolver(ctx, nil)
 	dctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
@@ -348,7 +348,7 @@ func detectOkta(ctx context.Context, client *httpclient.Client, domain string, r
 	// Method 1: Check DNS CNAMEs for common SSO subdomains pointing to Okta
 	for _, prefix := range oktaSubdomainPrefixes {
 		subdomain := fmt.Sprintf("%s.%s", prefix, domain)
-		cname, err := net.LookupCNAME(utils.AbsoluteLookupName(subdomain))
+		cname, err := utils.NewFailoverResolver(ctx, nil).LookupCNAME(ctx, utils.AbsoluteLookupName(subdomain))
 		if err != nil {
 			continue
 		}
