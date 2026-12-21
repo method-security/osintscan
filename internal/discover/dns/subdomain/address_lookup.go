@@ -46,6 +46,9 @@ func lookupCustomAddressRecord(ctx context.Context, host, server string, questio
 	msg := new(dns.Msg)
 	msg.SetQuestion(dns.Fqdn(host), questionType)
 	msg.RecursionDesired = true
+	// Match Go's resolver advertisement. The DNS client uses this value for
+	// its receive buffer too, preserving large UDP answers without TCP.
+	msg.SetEdns0(1232, false)
 	resp, err := exchangeDNSWithFallbackContext(ctx, msg, server)
 	if err != nil {
 		return err

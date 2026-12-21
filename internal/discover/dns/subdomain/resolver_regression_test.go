@@ -232,3 +232,55 @@ func TestCustomAddressLookupAcceptsResponsesAfterFiveSeconds(t *testing.T) {
 		})
 	}
 }
+
+func TestCustomAddressLookupAcceptsLargeUDPAnswersWithoutTCP(t *testing.T) {
+	for _, questionType := range []uint16{dns.TypeA, dns.TypeAAAA} {
+		t.Run(dns.TypeToString[questionType], func(t *testing.T) {
+			var sentLarge atomic.Bool
+			// Only UDP is listening. Missing EDNS forces truncation and an
+			// unavailable TCP fallback, as on networks that filter TCP DNS.
+			address := startWildcardTestDNSServer(t, func(w dns.ResponseWriter, req *dns.Msg) {
+				resp := new(dns.Msg)
+				resp.SetReply(req)
+				resp.Compress = true
+				if req.Question[0].Qtype == questionType {
+					for i := 0; i < 40; i++ {
+						header := dns.RR_Header{Name: req.Question[0].Name, Rrtype: questionType, Class: dns.ClassINET}
+						if questionType == dns.TypeA {
+							resp.Answer = append(resp.Answer, &dns.A{Hdr: header, A: net.IPv4(192, 0, 2, byte(i+1))})
+						} else {
+							ip := net.ParseIP("2001:db8::")
+							ip[15] = byte(i + 1)
+							resp.Answer = append(resp.Answer, &dns.AAAA{Hdr: header, AAAA: ip})
+						}
+					}
+					packed, err := resp.Pack()
+					if err != nil || len(packed) <= 512 || len(packed) > 1232 {
+						t.Errorf("invalid large-response fixture: bytes=%d err=%v", len(packed), err)
+						return
+					}
+					sentLarge.Store(true)
+				}
+				size := 512
+				if opt := req.IsEdns0(); opt != nil {
+					size = int(opt.UDPSize())
+				}
+				resp.Truncate(size)
+				if err := w.WriteMsg(resp); err != nil {
+					t.Error(err)
+				}
+			})
+			parent, cancel := context.WithTimeout(context.Background(), resolverExchangeTimeout)
+			defer cancel()
+			ctx, closePool := utils.WithDNSConnectionPool(withResolverHealth(parent))
+			defer closePool()
+			addresses := []string{address}
+			if err := lookupWithFailover(ctx, "host.example.test", utils.GetResolvers(addresses, svc1log.FromContext(ctx)), addresses, 0); err != nil {
+				t.Fatalf("large UDP address response required unavailable TCP: %v", err)
+			}
+			if !sentLarge.Load() {
+				t.Fatal("did not exercise an answer larger than 512 bytes")
+			}
+		})
+	}
+}
