@@ -145,6 +145,48 @@ func TestActiveDiscoveryAllResolversFailReportsIncomplete(t *testing.T) {
 	}
 }
 
+func TestLargeNoHitScanKeepsHealthyResolver(t *testing.T) {
+	for _, code := range []int{dns.RcodeNameError, dns.RcodeSuccess} {
+		t.Run(dns.RcodeToString[code], func(t *testing.T) {
+			var cnameQueries atomic.Int64
+			server := startWildcardTestDNSServer(t, func(w dns.ResponseWriter, req *dns.Msg) {
+				if req.Question[0].Name == "live.example.test." {
+					positiveDNSResponse(t, w, req)
+					return
+				}
+				if req.Question[0].Qtype == dns.TypeCNAME {
+					cnameQueries.Add(1)
+				}
+				writeWildcardTestResponse(t, w, req, code, nil, wildcardTestSOA())
+			})
+			words := make([]string, 1000)
+			for i := range words {
+				words[i] = fmt.Sprintf("missing%d", i)
+			}
+			ctx, cancel := context.WithTimeout(withResolverHealth(context.Background()), 30*time.Second)
+			defer cancel()
+			started := time.Now()
+			// Isolate enumeration here; wildcard classification has its own
+			// SOA/NXDOMAIN, NODATA, SERVFAIL, and inconclusive-response tests.
+			found, err := getSubdomainsActive(ctx, "example.test", words, 100, 1, 1, 0, 0, []string{server})
+			if err != nil || len(found) != 0 {
+				t.Fatalf("ordinary no-hits became findings or errors: found=%v error=%v", found, err)
+			}
+			if cnameQueries.Load() != int64(len(words)) {
+				t.Fatalf("checked CNAME for %d candidates, want %d", cnameQueries.Load(), len(words))
+			}
+			if !resolverAvailable(ctx, server) {
+				t.Fatal("healthy resolver removed after ordinary no-hits")
+			}
+			addresses := []string{server}
+			if err := lookupWithFailover(ctx, "live.example.test", utils.GetResolvers(addresses, svc1log.FromContext(ctx)), addresses, 0); err != nil {
+				t.Fatalf("healthy resolver could not discover a live name after no-hits: %v", err)
+			}
+			t.Logf("checked %d no-hit candidates and a live name in %s", len(words), time.Since(started))
+		})
+	}
+}
+
 func TestWildcardResolverHealthCarriesIntoEnumeration(t *testing.T) {
 	var badQueries atomic.Int64
 	bad := startWildcardTestDNSServer(t, func(w dns.ResponseWriter, req *dns.Msg) {
