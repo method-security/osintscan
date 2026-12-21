@@ -890,6 +890,17 @@
 </li>
         
           <li class="md-nav__item">
+  <a href="#dns-resolver-failover" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        DNS resolver failover
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
   <a href="#available-subcommands" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -1851,6 +1862,17 @@
 </li>
         
           <li class="md-nav__item">
+  <a href="#dns-resolver-failover" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        DNS resolver failover
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
   <a href="#available-subcommands" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -2457,6 +2479,24 @@ Global<span class="w"> </span>Flags:
 <h4 id="usage_4">Usage<a class="headerlink" href="#usage_4" title="Permanent link">#</a></h4>
 <div class="highlight"><pre><span></span><code>osintscan<span class="w"> </span>discover<span class="w"> </span>dns<span class="w"> </span><span class="o">[</span>command<span class="o">]</span>
 </code></pre></div>
+<h4 id="dns-resolver-failover">DNS resolver failover<a class="headerlink" href="#dns-resolver-failover" title="Permanent link">#</a></h4>
+<p>Forward, reverse, record, active-subdomain, ccTLD, and CDN lookups share a
+command-scoped resolver health policy. Failed lookups retry another configured
+resolver; three consecutive failures remove a server for the rest of the command.
+Valid negative answers do not trigger failover or count as failures. A new command
+starts with fresh resolver health. Parent cancellation does not penalize servers.</p>
+<p>Go's resolver handles address, PTR, CNAME, NS, MX, TXT, and SRV lookups with a
+five-second per-resolver budget (or a shorter configured limit). Active-subdomain
+CNAME/wildcard probes retain their separate UDP/TCP budgets. The records command
+retains its record parser and UDP/TCP selection, retries each record type
+independently, and keeps successful records when another type fails. Its configured
+overall query deadline still bounds retries; ccTLD's request timeout applies to
+each resolver attempt.</p>
+<p>Without custom resolvers, Go-based commands retain system DNS selection, including
+OS-managed failover; individual system nameservers are not removed by this policy.
+The records command retains its existing default resolver list. IDP, takeover,
+and ASN DNS lookups also use the shared wrapper with system defaults. Certificate
+and passive discovery API requests do not perform these direct DNS lookups.</p>
 <h4 id="available-subcommands">Available Subcommands<a class="headerlink" href="#available-subcommands" title="Permanent link">#</a></h4>
 <ul>
 <li><strong>certs</strong>: Retrieve SSL/TLS certificates for domains</li>
@@ -2585,10 +2625,10 @@ Flags:
 <p>Actively discover subdomains using brute-force techniques with wordlists.</p>
 <p>When multiple custom DNS resolvers are configured, transport errors, timeouts,
 and server failures retry the same candidate against another available resolver.
-Custom address lookups query A and AAAA concurrently with a ten-second budget,
-independent of the host resolver's per-query timeout and excluding time waiting
-for local connection capacity. System-default address resolution retains OS
-resolver behavior within that budget. Subsequent CNAME lookups and each wildcard record query get
+Address lookups use Go's resolver with a five-second outer budget, excluding time
+waiting for local connection capacity. Go retains control of address queries,
+response handling, and its underlying per-query timeouts. Subsequent CNAME lookups
+and each wildcard record query get
 a separate twenty-second budget: up to ten seconds for UDP, with up to ten more
 seconds for TCP fallback if UDP is unanswered or truncated. Resolvers with three
 consecutive failures are removed for the rest of the scan, including wildcard
