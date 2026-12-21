@@ -2,6 +2,7 @@ package subdomain
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net"
 	"sort"
@@ -81,14 +82,18 @@ func getSubdomainsActive(ctx context.Context, domain string, subdomainList []str
 	basePermutations := generatePermutations([]string{domain}, subdomainList)
 	validBaseSubdomains, err := testPermutations(ctx, basePermutations, resolvers, semaphore, &wg, subdomainsMutex, subdomainsSet, &subdomains, 1, recursiveDepth, sleep, rawResolvers)
 
+	var discoveryErrors []error
 	if err != nil {
-		return subdomains, err
+		discoveryErrors = append(discoveryErrors, err)
 	}
 
 	// For each subsequent depth, only build on valid subdomains from previous iteration
 	log.Info("Starting subdomain discovery", svc1log.SafeParam("base_subdomain count", len(validBaseSubdomains)))
 	currentDepthSubdomains := validBaseSubdomains
 	for depth := 2; depth <= recursiveDepth; depth++ {
+		if ctx.Err() != nil {
+			break
+		}
 		if len(currentDepthSubdomains) == 0 {
 			break // No valid subdomains to build on
 		}
@@ -126,15 +131,18 @@ func getSubdomainsActive(ctx context.Context, domain string, subdomainList []str
 		newPermutations := generatePermutations(validSubdomains, subdomainList)
 		currentDepthSubdomains, err = testPermutations(ctx, newPermutations, resolvers, semaphore, &wg, subdomainsMutex, subdomainsSet, &subdomains, depth, recursiveDepth, sleep, rawResolvers)
 		if err != nil {
-			return subdomains, err
+			discoveryErrors = append(discoveryErrors, err)
 		}
 	}
 
 	sort.Strings(subdomains)
 	if recursiveWildcardFailures > 0 {
-		return subdomains, fmt.Errorf("skipped %d recursive subdomain branches after inconclusive wildcard detection; results may be incomplete: %w", recursiveWildcardFailures, recursiveWildcardErr)
+		discoveryErrors = append(discoveryErrors, fmt.Errorf("skipped %d recursive subdomain branches after inconclusive wildcard detection; results may be incomplete: %w", recursiveWildcardFailures, recursiveWildcardErr))
 	}
-	return subdomains, nil
+	if ctx.Err() != nil {
+		discoveryErrors = append(discoveryErrors, ctx.Err())
+	}
+	return subdomains, errors.Join(discoveryErrors...)
 }
 
 func detectWildcardDNSProfileCached(ctx context.Context, domain string, wildcardChecks int, rawResolvers []string, wildcardProfileCache map[string]wildcardDNSProfile) (wildcardDNSProfile, error) {
@@ -281,13 +289,15 @@ func lookupCNAMEsContext(ctx context.Context, subdomain string, server string) (
 }
 
 func exchangeDNSWithFallbackContext(ctx context.Context, msg *dns.Msg, server string) (*dns.Msg, error) {
-	udpClient := &dns.Client{Net: "udp", Timeout: 5 * time.Second}
+	udpCtx, cancelUDP := context.WithTimeout(ctx, resolverUDPTimeout)
+	udpClient := &dns.Client{Net: "udp", Timeout: resolverUDPTimeout}
 	var resp *dns.Msg
-	conn, err := utils.DialDNSContext(ctx, "udp", server)
+	conn, err := utils.DialDNSContext(udpCtx, "udp", server)
 	if err == nil {
-		resp, _, err = udpClient.ExchangeWithConnContext(ctx, msg, &dns.Conn{Conn: conn})
+		resp, _, err = udpClient.ExchangeWithConnContext(udpCtx, msg, &dns.Conn{Conn: conn})
 		_ = conn.Close()
 	}
+	cancelUDP()
 	if err == nil && resp != nil && !resp.Truncated {
 		return resp, nil
 	}

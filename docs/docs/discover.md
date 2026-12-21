@@ -301,13 +301,16 @@ Actively discover subdomains using brute-force techniques with wordlists.
 
 When multiple custom DNS resolvers are configured, transport errors, timeouts,
 and server failures retry the same candidate against another available resolver.
-Each resolver attempt is limited to five seconds, excluding time waiting for
-local connection capacity. Resolvers with three consecutive failures are skipped for 30 seconds,
+Address lookups and subsequent CNAME lookups each receive a separate five-second
+budget, excluding time waiting for local connection capacity. Wildcard record
+queries also receive independent five-second budgets. Raw DNS queries reserve time
+for TCP fallback if UDP is unanswered. Resolvers with three consecutive failures are skipped for 30 seconds,
 including during wildcard checks and recursive depths. Successful responses reset
 the failure count, and a new scan starts with the full resolver list. Valid negative answers are not treated
 as resolver failures, and dangling CNAME discovery is preserved. If no resolver
 can finish a candidate lookup, the report includes an incomplete-discovery error
-and retains any subdomains already found.
+and retains any subdomains already found. Successfully resolved branches still
+receive deeper discovery when other branches are incomplete.
 
 ###### Usage
 ```bash

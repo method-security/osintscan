@@ -122,9 +122,7 @@ func detectWildcardDNSProfileWithResolvers(ctx context.Context, domain string, w
 			if !resolverAvailable(ctx, rawResolver) {
 				continue
 			}
-			attempt, cancel := context.WithTimeout(ctx, resolverAttemptTimeout)
-			outcome, resolverProfile, probeErr := probeWildcardDNSResolver(attempt, randomSubdomain, rawResolver, &stats)
-			cancel()
+			outcome, resolverProfile, probeErr := probeWildcardDNSResolver(ctx, randomSubdomain, rawResolver, &stats)
 			if ctx.Err() != nil {
 				return profile, ctx.Err()
 			}
@@ -275,6 +273,8 @@ func probeWildcardDNSResolver(ctx context.Context, host string, rawResolver stri
 }
 
 func queryWildcardDNSRecord(ctx context.Context, host string, rawResolver string, questionType uint16) (wildcardProbeStatus, wildcardDNSProfile, bool, bool, error) {
+	ctx, cancel := context.WithTimeout(ctx, resolverAttemptTimeout)
+	defer cancel()
 	profile := newWildcardDNSProfile()
 	msg := new(dns.Msg)
 	msg.SetQuestion(dns.Fqdn(host), questionType)

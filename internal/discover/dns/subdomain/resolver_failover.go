@@ -13,6 +13,7 @@ import (
 
 const (
 	resolverAttemptTimeout   = 5 * time.Second
+	resolverUDPTimeout       = 2 * time.Second
 	resolverFailureThreshold = 3
 	resolverCooldown         = 30 * time.Second
 )
@@ -116,18 +117,29 @@ func lookupWithFailover(ctx context.Context, host string, resolvers []*net.Resol
 		}
 		attempt, cancel := context.WithTimeout(ctx, resolverAttemptTimeout)
 		_, err := resolver.LookupHost(attempt, utils.AbsoluteLookupName(host))
+		cancel()
 		if isDNSNotFound(err) {
-			targets, cnameErr := lookupCNAMEsContext(attempt, host, address)
+			var targets []string
+			var cnameErr error
+			if resolver.Dial == nil {
+				targets, cnameErr = lookupSystemCNAMEs(ctx, host, rawResolvers, start)
+			} else {
+				// A slow negative address lookup must not consume the CNAME budget.
+				cnameCtx, cancelCNAME := context.WithTimeout(ctx, resolverAttemptTimeout)
+				targets, cnameErr = lookupCNAMEsContext(cnameCtx, host, address)
+				cancelCNAME()
+			}
 			if cnameErr != nil {
 				err = cnameErr
 			} else if len(targets) > 0 {
 				err = nil
 			}
 		}
-		cancel()
 		release()
 		if err == nil || isDNSNotFound(err) {
-			resolverSucceeded(ctx, address)
+			if resolver.Dial != nil {
+				resolverSucceeded(ctx, address)
+			}
 			return err
 		}
 		if ctx.Err() != nil {
@@ -142,4 +154,51 @@ func lookupWithFailover(ctx context.Context, host string, resolvers []*net.Resol
 		return fmt.Errorf("no usable DNS resolver for %s: %w", host, lastErr)
 	}
 	return fmt.Errorf("no usable DNS resolver for %s", host)
+}
+
+// The OS address resolver is a single resolver, but resolv.conf can contain
+// multiple servers. Raw CNAME queries need their own failover over that list.
+func lookupSystemCNAMEs(ctx context.Context, host string, addresses []string, start int) ([]string, error) {
+	var lastErr error
+	for offset := 0; offset < len(addresses); offset++ {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		address := addresses[(start+offset)%len(addresses)]
+		if address == "" {
+			continue
+		}
+		if !resolverAvailable(ctx, address) {
+			continue
+		}
+		release, err := utils.AcquireDNSLookupCapacity(ctx, address)
+		if err != nil {
+			return nil, err
+		}
+		if !resolverAvailable(ctx, address) {
+			release()
+			continue
+		}
+		attempt, cancel := context.WithTimeout(ctx, resolverAttemptTimeout)
+		targets, err := lookupCNAMEsContext(attempt, host, address)
+		cancel()
+		release()
+		if err == nil {
+			resolverSucceeded(ctx, address)
+			return targets, nil
+		}
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		lastErr = err
+		failResolver(ctx, address, err)
+	}
+	// Preserve system lookup behavior when no raw server could be discovered.
+	if len(nonEmptyRawResolvers(addresses)) == 0 {
+		return nil, nil
+	}
+	if lastErr != nil {
+		return nil, fmt.Errorf("no usable system DNS server for CNAME lookup: %w", lastErr)
+	}
+	return nil, fmt.Errorf("no usable system DNS server for CNAME lookup")
 }
