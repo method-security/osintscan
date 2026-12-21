@@ -273,7 +273,7 @@ func probeWildcardDNSResolver(ctx context.Context, host string, rawResolver stri
 }
 
 func queryWildcardDNSRecord(ctx context.Context, host string, rawResolver string, questionType uint16) (wildcardProbeStatus, wildcardDNSProfile, bool, bool, error) {
-	ctx, cancel := context.WithTimeout(ctx, resolverAttemptTimeout)
+	ctx, cancel := context.WithTimeout(ctx, resolverExchangeTimeout)
 	defer cancel()
 	profile := newWildcardDNSProfile()
 	msg := new(dns.Msg)

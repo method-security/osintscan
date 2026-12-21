@@ -51,7 +51,7 @@ func TestWildcardRecordsReachTCPWhenUDPIsSilent(t *testing.T) {
 		tcpQueries.Add(1)
 		writeWildcardTestResponse(t, w, req, dns.RcodeNameError, nil, wildcardTestSOA())
 	})
-	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	profile, err := detectWildcardDNSProfileWithResolvers(ctx, "example.test", 1, []string{address})
 	if err != nil {
@@ -69,7 +69,7 @@ func TestCNAMEReachesTCPWhenUDPIsSilent(t *testing.T) {
 	address := startDualTransportDNS(t, func(dns.ResponseWriter, *dns.Msg) {}, func(w dns.ResponseWriter, req *dns.Msg) {
 		danglingCNAMEAnswer(t, w, req)
 	})
-	ctx, cancel := context.WithTimeout(context.Background(), resolverAttemptTimeout)
+	ctx, cancel := context.WithTimeout(context.Background(), resolverExchangeTimeout)
 	defer cancel()
 	targets, err := lookupCNAMEsContext(ctx, "host.example.test", address)
 	if err != nil {
@@ -150,5 +150,28 @@ func TestUnresolvedSiblingsDoNotStopDeeperDiscovery(t *testing.T) {
 		if !present {
 			t.Errorf("lost deeper discovery %s: %v", want, found)
 		}
+	}
+}
+
+func TestDelayedUDPAnswerSurvivesUnavailableTCP(t *testing.T) {
+	address := startWildcardTestDNSServer(t, func(w dns.ResponseWriter, req *dns.Msg) {
+		time.Sleep(3 * time.Second)
+		if req.Question[0].Qtype == dns.TypeCNAME {
+			danglingCNAMEAnswer(t, w, req)
+			return
+		}
+		positiveDNSResponse(t, w, req)
+	})
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	status, profile, failed, _, err := queryWildcardDNSRecord(ctx, "host.example.test", address, dns.TypeA)
+	if err != nil || failed || status != wildcardProbePositive || !profile.HasAddresses() {
+		t.Fatalf("discarded delayed UDP wildcard answer: status=%v failed=%t err=%v", status, failed, err)
+	}
+	cnameCtx, cancelCNAME := context.WithTimeout(ctx, resolverExchangeTimeout)
+	defer cancelCNAME()
+	targets, err := lookupCNAMEsContext(cnameCtx, "host.example.test", address)
+	if err != nil || len(targets) != 1 {
+		t.Fatalf("discarded delayed UDP CNAME answer: targets=%v err=%v", targets, err)
 	}
 }

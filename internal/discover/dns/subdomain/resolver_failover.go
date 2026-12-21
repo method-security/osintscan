@@ -13,7 +13,8 @@ import (
 
 const (
 	resolverAttemptTimeout   = 5 * time.Second
-	resolverUDPTimeout       = 2 * time.Second
+	resolverUDPTimeout       = 5 * time.Second
+	resolverExchangeTimeout  = 2 * resolverAttemptTimeout
 	resolverFailureThreshold = 3
 	resolverCooldown         = 30 * time.Second
 )
@@ -125,7 +126,7 @@ func lookupWithFailover(ctx context.Context, host string, resolvers []*net.Resol
 				targets, cnameErr = lookupSystemCNAMEs(ctx, host, rawResolvers, start)
 			} else {
 				// A slow negative address lookup must not consume the CNAME budget.
-				cnameCtx, cancelCNAME := context.WithTimeout(ctx, resolverAttemptTimeout)
+				cnameCtx, cancelCNAME := context.WithTimeout(ctx, resolverExchangeTimeout)
 				targets, cnameErr = lookupCNAMEsContext(cnameCtx, host, address)
 				cancelCNAME()
 			}
@@ -179,7 +180,7 @@ func lookupSystemCNAMEs(ctx context.Context, host string, addresses []string, st
 			release()
 			continue
 		}
-		attempt, cancel := context.WithTimeout(ctx, resolverAttemptTimeout)
+		attempt, cancel := context.WithTimeout(ctx, resolverExchangeTimeout)
 		targets, err := lookupCNAMEsContext(attempt, host, address)
 		cancel()
 		release()
