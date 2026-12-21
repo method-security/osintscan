@@ -169,3 +169,40 @@ func TestDNSFailoverTimeoutRetriesAndCancellationDoesNotRemove(t *testing.T) {
 		t.Fatal("caller cancellation removed resolver")
 	}
 }
+
+func TestFailoverResolverPreservesAnsweredAddressFamily(t *testing.T) {
+	for _, family := range []uint16{dns.TypeA, dns.TypeAAAA} {
+		t.Run(dns.TypeToString[family], func(t *testing.T) {
+			var dropped atomic.Int64
+			server := failoverTestServer(t, func(w dns.ResponseWriter, req *dns.Msg) {
+				if req.Question[0].Qtype != family {
+					dropped.Add(1)
+					return // The sibling family never answers.
+				}
+				response := new(dns.Msg)
+				response.SetReply(req)
+				h := dns.RR_Header{Name: req.Question[0].Name, Rrtype: family, Class: dns.ClassINET, Ttl: 60}
+				if family == dns.TypeA {
+					response.Answer = []dns.RR{&dns.A{Hdr: h, A: net.ParseIP("192.0.2.10")}}
+				} else {
+					response.Answer = []dns.RR{&dns.AAAA{Hdr: h, AAAA: net.ParseIP("2001:db8::10")}}
+				}
+				_ = w.WriteMsg(response)
+			})
+			ctx := WithDNSResolverHealth(context.Background())
+			resolver := NewFailoverResolver(ctx, []string{server}, 100*time.Millisecond)
+			for i := 0; i < DNSResolverFailureThreshold+1; i++ {
+				addresses, err := resolver.LookupHost(ctx, "partial.example.test.")
+				if err != nil || len(addresses) != 1 {
+					t.Fatalf("discarded answered family: addresses=%v error=%v", addresses, err)
+				}
+			}
+			if !DNSResolverAvailable(ctx, server) {
+				t.Fatal("resolver with valid addresses was removed")
+			}
+			if dropped.Load() == 0 {
+				t.Fatal("test did not exercise an unanswered sibling query")
+			}
+		})
+	}
+}

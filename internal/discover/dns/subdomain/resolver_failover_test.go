@@ -23,6 +23,44 @@ func positiveDNSResponse(t *testing.T, w dns.ResponseWriter, req *dns.Msg) {
 	writeWildcardTestResponse(t, w, req, dns.RcodeSuccess, answers)
 }
 
+func TestResolverFailoverPreservesAnsweredFamilyAtDeadline(t *testing.T) {
+	for _, family := range []uint16{dns.TypeA, dns.TypeAAAA} {
+		t.Run(dns.TypeToString[family], func(t *testing.T) {
+			t.Parallel()
+			var dropped atomic.Int64
+			server := startWildcardTestDNSServer(t, func(w dns.ResponseWriter, req *dns.Msg) {
+				if req.Question[0].Qtype != family {
+					dropped.Add(1)
+					return
+				}
+				h := dns.RR_Header{Name: req.Question[0].Name, Rrtype: family, Class: dns.ClassINET, Ttl: 60}
+				var answer dns.RR = &dns.A{Hdr: h, A: net.ParseIP("192.0.2.10")}
+				if family == dns.TypeAAAA {
+					answer = &dns.AAAA{Hdr: h, AAAA: net.ParseIP("2001:db8::10")}
+				}
+				writeWildcardTestResponse(t, w, req, dns.RcodeSuccess, []dns.RR{answer})
+			})
+			ctx := withResolverHealth(context.Background())
+			// One prior failure below removal ensures a false timeout cannot
+			// silently penalize a resolver that returned a usable address.
+			for i := 0; i < resolverFailureThreshold-1; i++ {
+				failResolver(ctx, server, fmt.Errorf("prior failure"))
+			}
+			resolvers := utils.GetResolvers([]string{server}, svc1log.FromContext(ctx))
+			if err := lookupWithFailover(ctx, "partial.example.test", resolvers, []string{server}, 0); err != nil {
+				t.Fatalf("lost live subdomain when sibling timed out: %v", err)
+			}
+			failResolver(ctx, server, fmt.Errorf("subsequent failure"))
+			if !resolverAvailable(ctx, server) {
+				t.Fatal("partial success failed to reset resolver health")
+			}
+			if dropped.Load() == 0 {
+				t.Fatal("test did not exercise an unanswered sibling query")
+			}
+		})
+	}
+}
+
 func TestResolverFailoverRetriesAndSkipsUnavailableResolver(t *testing.T) {
 	for _, blackhole := range []bool{false, true} {
 		name := "SERVFAIL"
