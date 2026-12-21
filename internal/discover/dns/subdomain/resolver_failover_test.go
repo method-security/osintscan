@@ -149,7 +149,7 @@ func TestResolverFailoverParentCancellationDoesNotPoisonHealth(t *testing.T) {
 	}
 }
 
-func TestResolverHealthResetsOnSuccessAndRecoversAfterCooldown(t *testing.T) {
+func TestResolverHealthResetsOnSuccessButRemovalLastsForScan(t *testing.T) {
 	ctx := withResolverHealth(context.Background())
 	const address = "127.0.0.1:53"
 	err := errors.New("temporary DNS failure")
@@ -170,16 +170,13 @@ func TestResolverHealthResetsOnSuccessAndRecoversAfterCooldown(t *testing.T) {
 	if resolverAvailable(ctx, address) {
 		t.Fatal("repeated failures did not quarantine resolver")
 	}
-	h := ctx.Value(resolverHealthKey{}).(*resolverHealth)
-	h.mu.Lock()
-	h.failed[address] = resolverFailure{consecutive: resolverFailureThreshold, retryAfter: time.Now().Add(-time.Second)}
-	h.mu.Unlock()
-	if !resolverAvailable(ctx, address) {
-		t.Fatal("resolver did not recover after cooldown")
-	}
+	resolverSucceeded(ctx, address)
 	failResolver(ctx, address, err)
-	if !resolverAvailable(ctx, address) {
-		t.Fatal("cooldown did not reset failure streak")
+	if resolverAvailable(ctx, address) {
+		t.Fatal("late success re-enabled a removed resolver")
+	}
+	if !resolverAvailable(withResolverHealth(context.Background()), address) {
+		t.Fatal("new scan inherited a removed resolver")
 	}
 }
 
@@ -250,9 +247,11 @@ func TestIncompleteDiscoveryRetainsEarlierFindings(t *testing.T) {
 	}
 }
 
-func TestRecoveredResolverActuallyAnswersAfterCooldown(t *testing.T) {
+func TestRemovedResolverOnlyReturnsInNewScan(t *testing.T) {
 	var recovered atomic.Bool
+	var queries atomic.Int64
 	address := startWildcardTestDNSServer(t, func(w dns.ResponseWriter, req *dns.Msg) {
+		queries.Add(1)
 		if recovered.Load() {
 			positiveDNSResponse(t, w, req)
 			return
@@ -271,12 +270,18 @@ func TestRecoveredResolverActuallyAnswersAfterCooldown(t *testing.T) {
 		t.Fatal("resolver was not quarantined")
 	}
 	recovered.Store(true)
-	h := ctx.Value(resolverHealthKey{}).(*resolverHealth)
-	h.mu.Lock()
-	h.failed[address] = resolverFailure{consecutive: resolverFailureThreshold, retryAfter: time.Now().Add(-time.Second)}
-	h.mu.Unlock()
-	if err := lookupWithFailover(ctx, "host.example.test", resolvers, addresses, 0); err != nil {
-		t.Fatalf("recovered resolver was not used: %v", err)
+	before := queries.Load()
+	for i := 0; i < 20; i++ {
+		if err := lookupWithFailover(ctx, "host.example.test", resolvers, addresses, 0); err == nil {
+			t.Fatal("removed resolver returned to rotation within the scan")
+		}
+	}
+	if queries.Load() != before {
+		t.Fatal("removed resolver received more DNS queries")
+	}
+	freshScan := withResolverHealth(context.Background())
+	if err := lookupWithFailover(freshScan, "host.example.test", resolvers, addresses, 0); err != nil {
+		t.Fatalf("new scan did not retry recovered resolver: %v", err)
 	}
 }
 

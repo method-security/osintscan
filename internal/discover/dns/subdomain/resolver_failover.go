@@ -16,17 +16,15 @@ const (
 	resolverUDPTimeout       = 5 * time.Second
 	resolverExchangeTimeout  = 2 * resolverAttemptTimeout
 	resolverFailureThreshold = 3
-	resolverCooldown         = 30 * time.Second
 )
 
 type resolverHealthKey struct{}
 type resolverFailure struct {
 	consecutive int
-	retryAfter  time.Time
 }
 
 // Health is scoped to one scan, including wildcard checks and recursive depths.
-// Repeated failures temporarily quarantine a resolver; successful responses reset its streak.
+// Three consecutive failures remove a resolver for the rest of this scan.
 type resolverHealth struct {
 	mu     sync.Mutex
 	failed map[string]resolverFailure
@@ -47,12 +45,7 @@ func resolverAvailable(ctx context.Context, address string) bool {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	address = utils.NormalizeDNSAddress(address)
-	state := h.failed[address]
-	if !state.retryAfter.IsZero() && !time.Now().Before(state.retryAfter) {
-		delete(h.failed, address)
-		return true
-	}
-	return state.retryAfter.IsZero()
+	return h.failed[address].consecutive < resolverFailureThreshold
 }
 
 func failResolver(ctx context.Context, address string, err error) {
@@ -66,15 +59,15 @@ func failResolver(ctx context.Context, address string, err error) {
 	address = utils.NormalizeDNSAddress(address)
 	h.mu.Lock()
 	state := h.failed[address]
-	alreadyFailed := !state.retryAfter.IsZero()
-	state.consecutive++
-	if !alreadyFailed && state.consecutive >= resolverFailureThreshold {
-		state.retryAfter = time.Now().Add(resolverCooldown)
+	if state.consecutive >= resolverFailureThreshold {
+		h.mu.Unlock()
+		return
 	}
+	state.consecutive++
 	h.failed[address] = state
 	h.mu.Unlock()
-	if !alreadyFailed && !state.retryAfter.IsZero() {
-		svc1log.FromContext(ctx).Warn("Temporarily skipping DNS resolver after repeated failures",
+	if state.consecutive == resolverFailureThreshold {
+		svc1log.FromContext(ctx).Warn("Removing DNS resolver for the rest of this scan after repeated failures",
 			svc1log.SafeParam("resolver", address), svc1log.SafeParam("error", err.Error()))
 	}
 }
@@ -85,7 +78,11 @@ func resolverSucceeded(ctx context.Context, address string) {
 		return
 	}
 	h.mu.Lock()
-	delete(h.failed, utils.NormalizeDNSAddress(address))
+	address = utils.NormalizeDNSAddress(address)
+	// An already-running successful lookup must not re-enable a removed resolver.
+	if h.failed[address].consecutive < resolverFailureThreshold {
+		delete(h.failed, address)
+	}
 	h.mu.Unlock()
 }
 
