@@ -3,6 +3,7 @@ package subdomain
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net"
 	"strings"
 	"sync/atomic"
@@ -179,5 +180,148 @@ func TestResolverHealthResetsOnSuccessAndRecoversAfterCooldown(t *testing.T) {
 	failResolver(ctx, address, err)
 	if !resolverAvailable(ctx, address) {
 		t.Fatal("cooldown did not reset failure streak")
+	}
+}
+
+func TestConcurrentDiscoveryPreservesEveryCandidateDuringFailover(t *testing.T) {
+	var badQueries atomic.Int64
+	bad := startWildcardTestDNSServer(t, func(w dns.ResponseWriter, req *dns.Msg) {
+		badQueries.Add(1)
+		writeWildcardTestResponse(t, w, req, dns.RcodeServerFailure, nil)
+	})
+	good := startWildcardTestDNSServer(t, func(w dns.ResponseWriter, req *dns.Msg) { positiveDNSResponse(t, w, req) })
+	words := make([]string, 500)
+	for i := range words {
+		words[i] = fmt.Sprintf("host%d", i)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	found, err := getSubdomainsActive(ctx, "example.test", words, 100, 1, 1, 0, 0, []string{bad, good})
+	if err != nil {
+		t.Fatal(err)
+	}
+	seen := make(map[string]bool)
+	for _, name := range found {
+		seen[name] = true
+	}
+	for _, word := range words {
+		if !seen[word+".example.test"] {
+			t.Errorf("lost candidate %s during failover", word)
+		}
+	}
+	if len(found) != len(words) {
+		t.Fatalf("got %d results, want %d", len(found), len(words))
+	}
+	if badQueries.Load() == 0 {
+		t.Fatal("did not exercise failed resolver")
+	}
+}
+
+func TestCNAMETransportFailureRetriesCandidate(t *testing.T) {
+	first := startWildcardTestDNSServer(t, func(w dns.ResponseWriter, req *dns.Msg) {
+		if req.Question[0].Qtype == dns.TypeCNAME {
+			writeWildcardTestResponse(t, w, req, dns.RcodeServerFailure, nil)
+			return
+		}
+		writeWildcardTestResponse(t, w, req, dns.RcodeNameError, nil, wildcardTestSOA())
+	})
+	second := startWildcardTestDNSServer(t, func(w dns.ResponseWriter, req *dns.Msg) { positiveDNSResponse(t, w, req) })
+	ctx := withResolverHealth(context.Background())
+	addresses := []string{first, second}
+	if err := lookupWithFailover(ctx, "host.example.test", utils.GetResolvers(addresses, svc1log.FromContext(ctx)), addresses, 0); err != nil {
+		t.Fatalf("CNAME failure silently lost candidate instead of failing over: %v", err)
+	}
+}
+
+func TestIncompleteDiscoveryRetainsEarlierFindings(t *testing.T) {
+	resolver := startWildcardTestDNSServer(t, func(w dns.ResponseWriter, req *dns.Msg) {
+		if req.Question[0].Name == "found.example.test." {
+			positiveDNSResponse(t, w, req)
+			return
+		}
+		writeWildcardTestResponse(t, w, req, dns.RcodeServerFailure, nil)
+	})
+	found, err := getSubdomainsActive(context.Background(), "example.test", []string{"found", "unresolved"}, 1, 1, 1, 0, 0, []string{resolver})
+	if err == nil || !strings.Contains(err.Error(), "incomplete") {
+		t.Fatalf("expected incomplete report, got %v", err)
+	}
+	if len(found) != 1 || found[0] != "found.example.test" {
+		t.Fatalf("lost usable partial results: %v", found)
+	}
+}
+
+func TestRecoveredResolverActuallyAnswersAfterCooldown(t *testing.T) {
+	var recovered atomic.Bool
+	address := startWildcardTestDNSServer(t, func(w dns.ResponseWriter, req *dns.Msg) {
+		if recovered.Load() {
+			positiveDNSResponse(t, w, req)
+			return
+		}
+		writeWildcardTestResponse(t, w, req, dns.RcodeServerFailure, nil)
+	})
+	ctx := withResolverHealth(context.Background())
+	addresses := []string{address}
+	resolvers := utils.GetResolvers(addresses, svc1log.FromContext(ctx))
+	for i := 0; i < resolverFailureThreshold; i++ {
+		if err := lookupWithFailover(ctx, "host.example.test", resolvers, addresses, 0); err == nil {
+			t.Fatal("failed resolver returned success")
+		}
+	}
+	if resolverAvailable(ctx, address) {
+		t.Fatal("resolver was not quarantined")
+	}
+	recovered.Store(true)
+	h := ctx.Value(resolverHealthKey{}).(*resolverHealth)
+	h.mu.Lock()
+	h.failed[address] = resolverFailure{consecutive: resolverFailureThreshold, retryAfter: time.Now().Add(-time.Second)}
+	h.mu.Unlock()
+	if err := lookupWithFailover(ctx, "host.example.test", resolvers, addresses, 0); err != nil {
+		t.Fatalf("recovered resolver was not used: %v", err)
+	}
+}
+
+func TestResolverFailoverPreservesTCPFallback(t *testing.T) {
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = listener.Close() })
+	packet, err := net.ListenPacket("udp", listener.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = packet.Close() })
+	var tcpQueries atomic.Int64
+	udp := &dns.Server{PacketConn: packet, Handler: dns.HandlerFunc(func(w dns.ResponseWriter, req *dns.Msg) {
+		response := new(dns.Msg)
+		response.SetReply(req)
+		response.Truncated = true
+		if err := w.WriteMsg(response); err != nil {
+			t.Error(err)
+		}
+	})}
+	tcp := &dns.Server{Listener: listener, Handler: dns.HandlerFunc(func(w dns.ResponseWriter, req *dns.Msg) {
+		tcpQueries.Add(1)
+		positiveDNSResponse(t, w, req)
+	})}
+	for _, server := range []*dns.Server{udp, tcp} {
+		go func() {
+			if err := server.ActivateAndServe(); err != nil {
+				t.Error(err)
+			}
+		}()
+		t.Cleanup(func() { _ = server.Shutdown() })
+	}
+	ctx, closePool := utils.WithDNSConnectionPool(withResolverHealth(context.Background()))
+	defer closePool()
+	addresses := []string{listener.Addr().String()}
+	if err := lookupWithFailover(ctx, "host.example.test", utils.GetResolvers(addresses, svc1log.FromContext(ctx)), addresses, 0); err != nil {
+		t.Fatal(err)
+	}
+	if tcpQueries.Load() == 0 {
+		t.Fatal("truncated response did not fall back to TCP")
+	}
+	if !resolverAvailable(ctx, addresses[0]) {
+		t.Fatal("TCP fallback marked healthy resolver unavailable")
 	}
 }
