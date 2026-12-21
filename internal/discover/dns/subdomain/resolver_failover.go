@@ -114,7 +114,12 @@ func lookupWithFailover(ctx context.Context, host string, resolvers []*net.Resol
 			}
 		}
 		attempt, cancel := context.WithTimeout(ctx, resolverAttemptTimeout)
-		_, err := resolver.LookupHost(attempt, utils.AbsoluteLookupName(host))
+		var err error
+		if resolver.Dial == nil {
+			_, err = resolver.LookupHost(attempt, utils.AbsoluteLookupName(host))
+		} else {
+			err = lookupCustomAddresses(attempt, host, address)
+		}
 		cancel()
 		if isDNSNotFound(err) {
 			// Record the successful negative response before the separate CNAME

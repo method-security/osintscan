@@ -178,3 +178,57 @@ func TestDelayedUDPAnswerSurvivesUnavailableTCP(t *testing.T) {
 		t.Fatalf("discarded delayed UDP CNAME answer: targets=%v err=%v", targets, err)
 	}
 }
+
+func TestCustomAddressLookupAcceptsResponsesAfterFiveSeconds(t *testing.T) {
+	for _, kind := range []string{"A", "AAAA", "NXDOMAIN", "dangling CNAME"} {
+		t.Run(kind, func(t *testing.T) {
+			t.Parallel()
+			var cnameQueries atomic.Int64
+			address := startWildcardTestDNSServer(t, func(w dns.ResponseWriter, req *dns.Msg) {
+				if req.Question[0].Qtype == dns.TypeCNAME {
+					cnameQueries.Add(1)
+					if kind == "dangling CNAME" {
+						danglingCNAMEAnswer(t, w, req)
+					} else {
+						writeWildcardTestResponse(t, w, req, dns.RcodeNameError, nil, wildcardTestSOA())
+					}
+					return
+				}
+				time.Sleep(6 * time.Second)
+				if kind == "NXDOMAIN" || kind == "dangling CNAME" {
+					writeWildcardTestResponse(t, w, req, dns.RcodeNameError, nil, wildcardTestSOA())
+					return
+				}
+				var answers []dns.RR
+				if kind == "A" && req.Question[0].Qtype == dns.TypeA {
+					answers = []dns.RR{&dns.A{Hdr: dns.RR_Header{Name: req.Question[0].Name, Rrtype: dns.TypeA, Class: dns.ClassINET}, A: net.ParseIP("192.0.2.10")}}
+				}
+				if kind == "AAAA" && req.Question[0].Qtype == dns.TypeAAAA {
+					answers = []dns.RR{&dns.AAAA{Hdr: dns.RR_Header{Name: req.Question[0].Name, Rrtype: dns.TypeAAAA, Class: dns.ClassINET}, AAAA: net.ParseIP("2001:db8::10")}}
+				}
+				writeWildcardTestResponse(t, w, req, dns.RcodeSuccess, answers)
+			})
+			ctx, cancel := context.WithTimeout(withResolverHealth(context.Background()), 25*time.Second)
+			defer cancel()
+			addresses := []string{address}
+			err := lookupWithFailover(ctx, "host.example.test", utils.GetResolvers(addresses, svc1log.FromContext(ctx)), addresses, 0)
+			if kind == "NXDOMAIN" {
+				if !isDNSNotFound(err) {
+					t.Fatalf("late NXDOMAIN was treated as resolver failure: %v", err)
+				}
+			} else if err != nil {
+				t.Fatalf("lost delayed %s response: %v", kind, err)
+			}
+			if (kind == "NXDOMAIN" || kind == "dangling CNAME") && cnameQueries.Load() == 0 {
+				t.Fatal("delayed negative skipped CNAME discovery")
+			}
+			h := ctx.Value(resolverHealthKey{}).(*resolverHealth)
+			h.mu.Lock()
+			failures := h.failed[address].consecutive
+			h.mu.Unlock()
+			if failures != 0 {
+				t.Fatalf("valid delayed response counted as %d failures", failures)
+			}
+		})
+	}
+}
