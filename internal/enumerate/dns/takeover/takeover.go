@@ -8,6 +8,7 @@ import (
 
 	dnsfern "github.com/Method-Security/osintscan/generated/go/enumerate/dns"
 	osintConfig "github.com/Method-Security/osintscan/internal/config"
+	"github.com/Method-Security/osintscan/utils"
 	"github.com/palantir/witchcraft-go-logging/wlog/svclog/svc1log"
 )
 
@@ -41,6 +42,7 @@ func DetectDomainTakeover(ctx context.Context, config dnsfern.EnumerateDomainTak
 		}, nil
 	}
 
+	resolver := utils.NewFailoverResolver(ctx, nil)
 	var takeoverResults []*dnsfern.DomainTakeover
 	for _, target := range config.Targets {
 		var urlTargets []string
@@ -57,7 +59,7 @@ func DetectDomainTakeover(ctx context.Context, config dnsfern.EnumerateDomainTak
 			log.Debug("Testing target for takeover", svc1log.SafeParam("target", url))
 
 			// Retrieve CNAME record
-			domain, cname, returnsNXDomain, err := retrieveCNAMERecord(url)
+			domain, cname, returnsNXDomain, err := retrieveCNAMERecord(ctx, resolver, url)
 			if err != nil {
 				log.Warn("Failed to retrieve CNAME record",
 					svc1log.SafeParam("target", url),

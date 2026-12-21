@@ -94,69 +94,70 @@ func filterDNSRecordsByType(records []*common.DnsRecord, recordTypes []common.Dn
 	return filteredRecords
 }
 
-// getDNSRecords queries DNS for the specified record types for a domain and returns a DnsRecords struct.
-// When timeoutSeconds > 0, the (blocking) resolver query is bounded by that wall-clock deadline.
+// getDNSRecords preserves the command deadline while retrying each record type
+// independently, so a later success cannot hide a failed type's response code.
 func getDNSRecords(ctx context.Context, domain string, questionTypes []uint16, dnsResolvers []string, timeoutSeconds int) ([]*common.DnsRecord, error) {
-	log := svc1log.FromContext(ctx)
-
-	log.Debug("Querying DNS records",
-		svc1log.SafeParam("domain", domain),
-		svc1log.SafeParam("record_types_count", len(questionTypes)))
-
-	options := dnsx.DefaultOptions
-	options.QuestionTypes = questionTypes
-	if len(dnsResolvers) > 0 {
-		options.BaseResolvers = dnsResolvers
+	ctx = utils.WithDNSResolverHealth(ctx)
+	if timeoutSeconds > 0 {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, time.Duration(timeoutSeconds)*time.Second)
+		defer cancel()
 	}
-	client, err := dnsx.New(options)
-	if err != nil {
-		log.Warn("Failed to create DNS client",
-			svc1log.SafeParam("domain", domain),
-			svc1log.SafeParam("error", err.Error()))
-		return []*common.DnsRecord{}, err
+	if len(dnsResolvers) == 0 {
+		dnsResolvers = dnsx.DefaultOptions.BaseResolvers
 	}
-
-	// dnsx exposes no timeout option, so bound the blocking query with a context
-	// deadline. The detached goroutine returns once the resolver's own retry budget
-	// is exhausted, so it cannot leak indefinitely.
-	if timeoutSeconds <= 0 {
-		return collectDNSRecords(ctx, client, domain, questionTypes)
+	var records []*common.DnsRecord
+	var failures []error
+	for index, questionType := range questionTypes {
+		if ctx.Err() != nil {
+			failures = append(failures, ctx.Err())
+			break
+		}
+		found, err := utils.DNSFailover(ctx, dnsResolvers, index%len(dnsResolvers), utils.DNSAttemptTimeout, func(attempt context.Context, server string) ([]*common.DnsRecord, error) {
+			options := dnsx.DefaultOptions
+			options.QuestionTypes = []uint16{questionType}
+			options.BaseResolvers = []string{server}
+			options.MaxRetries = 1
+			options.Timeout = utils.DNSAttemptTimeout
+			if deadline, ok := attempt.Deadline(); ok {
+				options.Timeout = time.Until(deadline)
+			}
+			client, err := dnsx.New(options)
+			if err != nil {
+				return nil, err
+			}
+			return collectDNSRecordsBounded(attempt, client, domain, []uint16{questionType})
+		})
+		records = append(records, found...)
+		if err != nil {
+			failures = append(failures, fmt.Errorf("DNS %s query for %s: %w", dns.TypeToString[questionType], domain, err))
+		}
 	}
+	return records, errors.Join(failures...)
+}
 
-	queryCtx, cancel := context.WithTimeout(ctx, time.Duration(timeoutSeconds)*time.Second)
-	defer cancel()
-
-	type recordsResult struct {
+// dnsx queries lack context support; use its transport timeout and one attempt
+// to bound the worker, and honor cancellation while awaiting its result.
+func collectDNSRecordsBounded(ctx context.Context, client *dnsx.DNSX, domain string, questionTypes []uint16) ([]*common.DnsRecord, error) {
+	type result struct {
 		records []*common.DnsRecord
 		err     error
 	}
-	resultCh := make(chan recordsResult, 1)
+	done := make(chan result, 1)
 	go func() {
-		records, queryErr := collectDNSRecords(ctx, client, domain, questionTypes)
-		resultCh <- recordsResult{records: records, err: queryErr}
+		records, err := collectDNSRecords(ctx, client, domain, questionTypes)
+		done <- result{records, err}
 	}()
-
 	select {
-	case <-queryCtx.Done():
-		// The resolver may have completed in the same scheduling window the
-		// context fired; prefer an already-available result over reporting a
-		// failure that didn't actually happen.
+	case r := <-done:
+		return r.records, r.err
+	case <-ctx.Done():
 		select {
-		case result := <-resultCh:
-			return result.records, result.err
+		case r := <-done:
+			return r.records, r.err
 		default:
 		}
-		// Distinguish a parent-context cancellation (e.g. CLI interrupt) from an
-		// actual resolver timeout so the error isn't misattributed.
-		if errors.Is(queryCtx.Err(), context.Canceled) {
-			return []*common.DnsRecord{}, fmt.Errorf("DNS query for %s canceled: %w", domain, queryCtx.Err())
-		}
-		log.Warn("DNS query timed out",
-			svc1log.SafeParam("domain", domain),
-			svc1log.SafeParam("timeoutSeconds", timeoutSeconds))
-		return []*common.DnsRecord{}, fmt.Errorf("DNS query for %s timed out after %d seconds", domain, timeoutSeconds)
-	case result := <-resultCh:
-		return result.records, result.err
+		return nil, ctx.Err()
 	}
 }
 
@@ -173,6 +174,16 @@ func collectDNSRecords(ctx context.Context, client *dnsx.DNSX, domain string, qu
 			svc1log.SafeParam("domain", domain),
 			svc1log.SafeParam("error", err.Error()))
 		return []*common.DnsRecord{}, err
+	}
+
+	if results == nil || (results.RawResp == nil && len(results.A) == 0 && len(results.AAAA) == 0) {
+		return nil, fmt.Errorf("DNS query returned no response")
+	}
+	if results.RawResp != nil && results.RawResp.Truncated {
+		return nil, fmt.Errorf("DNS query remained truncated after TCP fallback")
+	}
+	if results.StatusCodeRaw != dns.RcodeSuccess && results.StatusCodeRaw != dns.RcodeNameError {
+		return nil, fmt.Errorf("DNS query returned %s", dns.RcodeToString[results.StatusCodeRaw])
 	}
 
 	log.Debug("DNS query successful", svc1log.SafeParam("domain", domain))
@@ -243,6 +254,7 @@ func collectDNSRecords(ctx context.Context, client *dnsx.DNSX, domain string, qu
 // DiscoverDomainDNSRecords queries DNS for all records for a given domain.
 // Returns a report containing all records and any non-fatal errors encountered.
 func DiscoverDomainDNSRecords(ctx context.Context, config dnsfern.DiscoverDnsRecordsConfig) *dnsfern.DiscoverDnsRecordsReport {
+	ctx = utils.WithDNSResolverHealth(ctx)
 	log := svc1log.FromContext(ctx)
 	errs := []string{}
 

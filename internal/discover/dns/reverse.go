@@ -3,10 +3,8 @@ package dns
 import (
 	"context"
 	"fmt"
-	"net"
 	"runtime"
 	"sync"
-	"sync/atomic"
 
 	dnsfern "github.com/Method-Security/osintscan/generated/go/discover/dns"
 	"github.com/Method-Security/osintscan/utils"
@@ -82,10 +80,9 @@ func performConcurrentReverseLookups(ctx context.Context, ips []string, dnsResol
 
 	semaphore := make(chan struct{}, maxWorkers)
 	var wg sync.WaitGroup
-	var resolverIndex int64
 
 	// Create resolvers for round-robin usage
-	resolvers := utils.GetResolvers(dnsResolvers, log)
+	resolver := utils.NewFailoverResolver(ctx, dnsResolvers)
 
 	for _, ip := range ips {
 		wg.Add(1)
@@ -99,11 +96,6 @@ func performConcurrentReverseLookups(ctx context.Context, ips []string, dnsResol
 			case <-ctx.Done():
 				return
 			}
-
-			// Use round robin for resolver selection
-			currentIndex := atomic.AddInt64(&resolverIndex, 1) - 1
-			resolverIdx := currentIndex % int64(len(resolvers))
-			resolver := resolvers[resolverIdx]
 
 			// Perform reverse lookup
 			lookup, err := performSingleReverseLookup(ctx, ip, resolver)
@@ -127,7 +119,7 @@ func performConcurrentReverseLookups(ctx context.Context, ips []string, dnsResol
 }
 
 // performSingleReverseLookup performs a reverse DNS lookup for a single IP address
-func performSingleReverseLookup(ctx context.Context, ip string, resolver *net.Resolver) (*dnsfern.ReverseDetails, error) {
+func performSingleReverseLookup(ctx context.Context, ip string, resolver utils.DNSResolver) (*dnsfern.ReverseDetails, error) {
 	// Perform reverse DNS lookup to get all PTR records
 	names, err := resolver.LookupAddr(ctx, ip)
 	if err != nil {

@@ -108,14 +108,14 @@ func isVulnerable(cname string, body *string, returnsNXDomain bool, fp dnsfern.D
 }
 
 // retrieveCNAMERecord returns the original domain, CNAME target (if any), and if the CNAME target returns NXDOMAIN.
-func retrieveCNAMERecord(rawURL string) (string, string, bool, error) {
+func retrieveCNAMERecord(ctx context.Context, resolver utils.DNSResolver, rawURL string) (string, string, bool, error) {
 	domain, err := getDomainFromURL(rawURL)
 	if err != nil {
 		return "", "", false, err
 	}
 
 	// Lookup the CNAME for the domain
-	cnameTarget, err := net.LookupCNAME(utils.AbsoluteLookupName(domain))
+	cnameTarget, err := resolver.LookupCNAME(ctx, utils.AbsoluteLookupName(domain))
 	if err != nil {
 		// This could be NXDOMAIN for the base domain itself
 		if dnsErr, ok := err.(*net.DNSError); ok {
@@ -127,7 +127,7 @@ func retrieveCNAMERecord(rawURL string) (string, string, bool, error) {
 	}
 
 	// Attempt to resolve the CNAME target (to see if it returns NXDOMAIN)
-	_, err = net.LookupHost(utils.AbsoluteLookupName(cnameTarget))
+	_, err = resolver.LookupHost(ctx, utils.AbsoluteLookupName(cnameTarget))
 	if err != nil {
 		if dnsErr, ok := err.(*net.DNSError); ok {
 			if isNXDomainError(dnsErr.Err) {

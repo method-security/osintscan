@@ -137,6 +137,28 @@ Comprehensive DNS intelligence gathering capabilities.
 osintscan discover dns [command]
 ```
 
+#### DNS resolver failover
+
+Forward, reverse, record, active-subdomain, ccTLD, and CDN lookups share a
+command-scoped resolver health policy. Failed lookups retry another configured
+resolver; three consecutive failures remove a server for the rest of the command.
+Valid negative answers do not trigger failover or count as failures. A new command
+starts with fresh resolver health. Parent cancellation does not penalize servers.
+
+Go's resolver handles address, PTR, CNAME, NS, MX, TXT, and SRV lookups with a
+five-second per-resolver budget (or a shorter configured limit). Active-subdomain
+CNAME/wildcard probes retain their separate UDP/TCP budgets. The records command
+retains its record parser and UDP/TCP selection, retries each record type
+independently, and keeps successful records when another type fails. Its configured
+overall query deadline still bounds retries; ccTLD's request timeout applies to
+each resolver attempt.
+
+Without custom resolvers, Go-based commands retain system DNS selection, including
+OS-managed failover; individual system nameservers are not removed by this policy.
+The records command retains its existing default resolver list. IDP, takeover,
+and ASN DNS lookups also use the shared wrapper with system defaults. Certificate
+and passive discovery API requests do not perform these direct DNS lookups.
+
 #### Available Subcommands
 
 - **certs**: Retrieve SSL/TLS certificates for domains

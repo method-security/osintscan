@@ -10,7 +10,6 @@ import (
 	"net"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	// Generated
@@ -24,27 +23,13 @@ import (
 )
 
 // dnsCallTimeout derives the per-DNS-call deadline from config.Timeout
-// (which the CLI documents as the per-request timeout in milliseconds
-// for DNS calls). Returns 0 if the caller passed a nonpositive value,
-// in which case callers should fall through to the parent context with
-// no extra deadline.
+// (which the CLI documents in milliseconds). A nonpositive value uses the
+// shared resolver default; caller cancellation always remains in effect.
 func dnsCallTimeout(timeoutMs int) time.Duration {
 	if timeoutMs <= 0 {
 		return 0
 	}
 	return time.Duration(timeoutMs) * time.Millisecond
-}
-
-// withDNSDeadline returns a child context bounded by the per-call
-// timeout, or the parent context unchanged if no timeout is configured.
-// The caller MUST defer the returned cancel func — when no deadline was
-// applied we still return a no-op cancel so call sites stay simple.
-func withDNSDeadline(parent context.Context, timeoutMs int) (context.Context, context.CancelFunc) {
-	d := dnsCallTimeout(timeoutMs)
-	if d == 0 {
-		return parent, func() {}
-	}
-	return context.WithTimeout(parent, d)
 }
 
 // PivotCcTLD is the main entry point.  It orchestrates the full ccTLD pivot
@@ -126,7 +111,7 @@ func PivotCcTLD(ctx context.Context, config dnsfern.DiscoverDnsCctldConfig) dnsf
 	}
 
 	// Build resolver pool.
-	resolvers := utils.GetResolvers(config.DnsResolvers, log)
+	resolver := utils.NewFailoverResolver(ctx, config.DnsResolvers, dnsCallTimeout(config.Timeout))
 
 	// Fan-out over TLDs.
 	type result struct {
@@ -141,7 +126,6 @@ func PivotCcTLD(ctx context.Context, config dnsfern.DiscoverDnsCctldConfig) dnsf
 	semaphore := make(chan struct{}, threads)
 	resultCh := make(chan result, len(normalizedTLDs))
 	var wg sync.WaitGroup
-	var resolverIndex int64
 
 	for _, tld := range normalizedTLDs {
 		// Respect context cancellation before queuing new work.
@@ -155,13 +139,6 @@ func PivotCcTLD(ctx context.Context, config dnsfern.DiscoverDnsCctldConfig) dnsf
 			defer wg.Done()
 			defer func() { <-semaphore }()
 
-			// Round-robin a resolver per candidate so a slow resolver
-			// can't sequentially block the whole sweep.
-			var resolver *net.Resolver
-			if len(resolvers) > 0 {
-				idx := atomic.AddInt64(&resolverIndex, 1) - 1
-				resolver = resolvers[idx%int64(len(resolvers))]
-			}
 			candidate, candidateErr := processCandidateTLD(ctx, baseLabel, tld, inputApex, config, resolver)
 			r := result{}
 			if candidateErr != "" {
@@ -245,7 +222,7 @@ func processCandidateTLD(
 	tld string,
 	inputApex string,
 	config dnsfern.DiscoverDnsCctldConfig,
-	resolver *net.Resolver,
+	resolver utils.DNSResolver,
 ) (*dnsfern.DiscoverDnsCctldCandidate, string) {
 	fqdn := baseLabel + "." + tld
 
@@ -266,9 +243,7 @@ func processCandidateTLD(
 	// mail-only apex domain), we still want to surface it — so we only
 	// skip immediately on a true NXDOMAIN; other errors cause a fallthrough
 	// to the NS/MX lookups below.
-	dnsCtx, cancel := withDNSDeadline(ctx, config.Timeout)
-	defer cancel()
-	ips, lookupErr := resolver.LookupHost(dnsCtx, utils.AbsoluteLookupName(fqdn))
+	ips, lookupErr := resolver.LookupHost(ctx, utils.AbsoluteLookupName(fqdn))
 	if lookupErr != nil && isDNSNotFound(lookupErr) {
 		// True NXDOMAIN: the name does not exist in DNS at all — skip.
 		return nil, ""
@@ -278,7 +253,7 @@ func processCandidateTLD(
 
 	// Wildcard detection is only meaningful when we have IPs to compare
 	// against. detectCandidateWildcard already guards len(baseIPs)==0.
-	wildcardDetected := detectCandidateWildcard(ctx, fqdn, ips, resolver, config.Timeout)
+	wildcardDetected := detectCandidateWildcard(ctx, fqdn, ips, resolver)
 
 	// Separate A and AAAA.
 	var aRecords, aaaaRecords []string
@@ -300,9 +275,9 @@ func processCandidateTLD(
 		svc1log.SafeParam("aaaa_count", len(aaaaRecords)))
 
 	// Resolve NS records (with the same per-call deadline).
-	nsRecords := lookupNS(ctx, fqdn, resolver, config.Timeout)
+	nsRecords := lookupNS(ctx, fqdn, resolver)
 	// Resolve MX records (with the same per-call deadline).
-	mxRecords := lookupMX(ctx, fqdn, resolver, config.Timeout)
+	mxRecords := lookupMX(ctx, fqdn, resolver)
 
 	// If the initial A/AAAA lookup failed (non-NXDOMAIN) and NS/MX also
 	// returned nothing, there is no evidence this apex domain is active —
@@ -336,7 +311,7 @@ func processCandidateTLD(
 // detectCandidateWildcard checks whether the registry zone for this candidate
 // exhibits wildcard behavior. baseIPs is the already-resolved IP set for fqdn,
 // passed in to avoid a redundant apex lookup.
-func detectCandidateWildcard(ctx context.Context, fqdn string, baseIPs []string, resolver *net.Resolver, timeoutMs int) bool {
+func detectCandidateWildcard(ctx context.Context, fqdn string, baseIPs []string, resolver utils.DNSResolver) bool {
 	if resolver == nil || len(baseIPs) == 0 {
 		return false
 	}
@@ -351,9 +326,7 @@ func detectCandidateWildcard(ctx context.Context, fqdn string, baseIPs []string,
 	if err != nil {
 		return false
 	}
-	randCtx, randCancel := withDNSDeadline(ctx, timeoutMs)
-	defer randCancel()
-	randomIPs, err := resolver.LookupHost(randCtx, utils.AbsoluteLookupName(randomFQDN))
+	randomIPs, err := resolver.LookupHost(ctx, utils.AbsoluteLookupName(randomFQDN))
 	if err != nil || len(randomIPs) == 0 {
 		return false
 	}
@@ -383,10 +356,8 @@ func generateRandomLabel(domain string) (string, error) {
 
 // lookupNS returns the NS records for the given FQDN using the resolver,
 // bounded by the per-call DNS deadline.
-func lookupNS(ctx context.Context, fqdn string, resolver *net.Resolver, timeoutMs int) []string {
-	c, cancel := withDNSDeadline(ctx, timeoutMs)
-	defer cancel()
-	nsList, err := resolver.LookupNS(c, utils.AbsoluteLookupName(fqdn))
+func lookupNS(ctx context.Context, fqdn string, resolver utils.DNSResolver) []string {
+	nsList, err := resolver.LookupNS(ctx, utils.AbsoluteLookupName(fqdn))
 	if err != nil {
 		return nil
 	}
@@ -399,10 +370,8 @@ func lookupNS(ctx context.Context, fqdn string, resolver *net.Resolver, timeoutM
 
 // lookupMX returns the MX records for the given FQDN using the resolver,
 // bounded by the per-call DNS deadline.
-func lookupMX(ctx context.Context, fqdn string, resolver *net.Resolver, timeoutMs int) []string {
-	c, cancel := withDNSDeadline(ctx, timeoutMs)
-	defer cancel()
-	mxList, err := resolver.LookupMX(c, utils.AbsoluteLookupName(fqdn))
+func lookupMX(ctx context.Context, fqdn string, resolver utils.DNSResolver) []string {
+	mxList, err := resolver.LookupMX(ctx, utils.AbsoluteLookupName(fqdn))
 	if err != nil {
 		return nil
 	}

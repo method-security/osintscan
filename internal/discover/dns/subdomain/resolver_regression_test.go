@@ -2,6 +2,7 @@ package subdomain
 
 import (
 	"context"
+	"fmt"
 	"net"
 	"strings"
 	"sync/atomic"
@@ -222,12 +223,11 @@ func TestGoAddressLookupPreservesResponseTypes(t *testing.T) {
 			if (kind == "NXDOMAIN" || kind == "dangling CNAME") && cnameQueries.Load() == 0 {
 				t.Fatal("delayed negative skipped CNAME discovery")
 			}
-			h := ctx.Value(resolverHealthKey{}).(*resolverHealth)
-			h.mu.Lock()
-			failures := h.failed[address].consecutive
-			h.mu.Unlock()
-			if failures != 0 {
-				t.Fatalf("valid delayed response counted as %d failures", failures)
+			for i := 0; i < resolverFailureThreshold-1; i++ {
+				failResolver(ctx, address, fmt.Errorf("later failure"))
+			}
+			if !resolverAvailable(ctx, address) {
+				t.Fatal("valid response counted toward failure streak")
 			}
 		})
 	}

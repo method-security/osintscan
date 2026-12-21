@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"math/rand"
 	"net"
 	"net/netip"
 	"os"
@@ -116,14 +115,10 @@ func RunDiscoverCdns(ctx context.Context, config cdnfern.DiscoverCdnConfig) *cdn
 // resolveDomain returns the A/AAAA records for a domain using the configured
 // DNS resolvers, or the system default resolver when none are provided.
 func resolveDomain(ctx context.Context, domain string, dnsResolvers []string) ([]string, error) {
-	log := svc1log.FromContext(ctx)
-	resolvers := utils.GetResolvers(dnsResolvers, log)
-	resolverIndex := rand.Intn(len(resolvers))
-	resolver := resolvers[resolverIndex]
-
-	resolverAddress := "system default resolver"
-	if len(dnsResolvers) > 0 {
-		resolverAddress = utils.NormalizeDNSAddress(dnsResolvers[resolverIndex])
+	resolver := utils.NewFailoverResolver(ctx, dnsResolvers)
+	resolverAddress := "configured DNS resolvers"
+	if len(dnsResolvers) == 0 {
+		resolverAddress = "system default resolver"
 	}
 
 	ips, err := resolver.LookupHost(ctx, utils.AbsoluteLookupName(domain))
