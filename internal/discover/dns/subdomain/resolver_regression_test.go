@@ -179,7 +179,7 @@ func TestDelayedUDPAnswerSurvivesUnavailableTCP(t *testing.T) {
 	}
 }
 
-func TestCustomAddressLookupAcceptsResponsesAfterFiveSeconds(t *testing.T) {
+func TestGoAddressLookupPreservesResponseTypes(t *testing.T) {
 	for _, kind := range []string{"A", "AAAA", "NXDOMAIN", "dangling CNAME"} {
 		t.Run(kind, func(t *testing.T) {
 			t.Parallel()
@@ -194,7 +194,7 @@ func TestCustomAddressLookupAcceptsResponsesAfterFiveSeconds(t *testing.T) {
 					}
 					return
 				}
-				time.Sleep(6 * time.Second)
+				time.Sleep(2 * time.Second)
 				if kind == "NXDOMAIN" || kind == "dangling CNAME" {
 					writeWildcardTestResponse(t, w, req, dns.RcodeNameError, nil, wildcardTestSOA())
 					return
@@ -233,7 +233,7 @@ func TestCustomAddressLookupAcceptsResponsesAfterFiveSeconds(t *testing.T) {
 	}
 }
 
-func TestCustomAddressLookupAcceptsLargeUDPAnswersWithoutTCP(t *testing.T) {
+func TestGoAddressLookupAcceptsLargeUDPAnswersWithoutTCP(t *testing.T) {
 	for _, questionType := range []uint16{dns.TypeA, dns.TypeAAAA} {
 		t.Run(dns.TypeToString[questionType], func(t *testing.T) {
 			var sentLarge atomic.Bool

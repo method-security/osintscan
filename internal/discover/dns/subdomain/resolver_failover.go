@@ -12,9 +12,9 @@ import (
 )
 
 const (
-	resolverAttemptTimeout   = 10 * time.Second
-	resolverUDPTimeout       = resolverAttemptTimeout
-	resolverExchangeTimeout  = 2 * resolverAttemptTimeout
+	resolverAttemptTimeout   = 5 * time.Second
+	resolverTransportTimeout = 10 * time.Second
+	resolverExchangeTimeout  = 2 * resolverTransportTimeout
 	resolverFailureThreshold = 3
 )
 
@@ -114,12 +114,7 @@ func lookupWithFailover(ctx context.Context, host string, resolvers []*net.Resol
 			}
 		}
 		attempt, cancel := context.WithTimeout(ctx, resolverAttemptTimeout)
-		var err error
-		if resolver.Dial == nil {
-			_, err = resolver.LookupHost(attempt, utils.AbsoluteLookupName(host))
-		} else {
-			err = lookupCustomAddresses(attempt, host, address)
-		}
+		_, err := resolver.LookupHost(attempt, utils.AbsoluteLookupName(host))
 		cancel()
 		if isDNSNotFound(err) {
 			// Record the successful negative response before the separate CNAME

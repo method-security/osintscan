@@ -301,10 +301,10 @@ Actively discover subdomains using brute-force techniques with wordlists.
 
 When multiple custom DNS resolvers are configured, transport errors, timeouts,
 and server failures retry the same candidate against another available resolver.
-Custom address lookups query A and AAAA concurrently with a ten-second budget,
-independent of the host resolver's per-query timeout and excluding time waiting
-for local connection capacity. System-default address resolution retains OS
-resolver behavior within that budget. Subsequent CNAME lookups and each wildcard record query get
+Address lookups use Go's resolver with a five-second outer budget, excluding time
+waiting for local connection capacity. Go retains control of address queries,
+response handling, and its underlying per-query timeouts. Subsequent CNAME lookups
+and each wildcard record query get
 a separate twenty-second budget: up to ten seconds for UDP, with up to ten more
 seconds for TCP fallback if UDP is unanswered or truncated. Resolvers with three
 consecutive failures are removed for the rest of the scan, including wildcard
