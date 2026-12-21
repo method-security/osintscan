@@ -51,7 +51,7 @@ func TestWildcardRecordsReachTCPWhenUDPIsSilent(t *testing.T) {
 		tcpQueries.Add(1)
 		writeWildcardTestResponse(t, w, req, dns.RcodeNameError, nil, wildcardTestSOA())
 	})
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 3*resolverExchangeTimeout)
 	defer cancel()
 	profile, err := detectWildcardDNSProfileWithResolvers(ctx, "example.test", 1, []string{address})
 	if err != nil {
@@ -67,6 +67,8 @@ func TestWildcardRecordsReachTCPWhenUDPIsSilent(t *testing.T) {
 
 func TestCNAMEReachesTCPWhenUDPIsSilent(t *testing.T) {
 	address := startDualTransportDNS(t, func(dns.ResponseWriter, *dns.Msg) {}, func(w dns.ResponseWriter, req *dns.Msg) {
+		// A response after the old five-second TCP limit must still be accepted.
+		time.Sleep(6 * time.Second)
 		danglingCNAMEAnswer(t, w, req)
 	})
 	ctx, cancel := context.WithTimeout(context.Background(), resolverExchangeTimeout)
@@ -155,7 +157,8 @@ func TestUnresolvedSiblingsDoNotStopDeeperDiscovery(t *testing.T) {
 
 func TestDelayedUDPAnswerSurvivesUnavailableTCP(t *testing.T) {
 	address := startWildcardTestDNSServer(t, func(w dns.ResponseWriter, req *dns.Msg) {
-		time.Sleep(3 * time.Second)
+		// Exercise responses beyond the old five-second UDP limit.
+		time.Sleep(6 * time.Second)
 		if req.Question[0].Qtype == dns.TypeCNAME {
 			danglingCNAMEAnswer(t, w, req)
 			return

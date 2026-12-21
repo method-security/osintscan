@@ -38,7 +38,7 @@ func TestResolverFailoverRetriesAndSkipsUnavailableResolver(t *testing.T) {
 				}
 			})
 			good := startWildcardTestDNSServer(t, func(w dns.ResponseWriter, req *dns.Msg) { positiveDNSResponse(t, w, req) })
-			parent, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+			parent, cancel := context.WithTimeout(context.Background(), time.Duration(resolverFailureThreshold+2)*resolverAttemptTimeout)
 			defer cancel()
 			ctx, closePool := utils.WithDNSConnectionPool(withResolverHealth(parent))
 			defer closePool()

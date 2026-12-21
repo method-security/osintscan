@@ -301,9 +301,9 @@ Actively discover subdomains using brute-force techniques with wordlists.
 
 When multiple custom DNS resolvers are configured, transport errors, timeouts,
 and server failures retry the same candidate against another available resolver.
-Address lookups have a five-second budget, excluding time waiting for local
+Address lookups have a ten-second budget, excluding time waiting for local
 connection capacity. Subsequent CNAME lookups and each wildcard record query get
-a separate ten-second budget: up to five seconds for UDP, with up to five more
+a separate twenty-second budget: up to ten seconds for UDP, with up to ten more
 seconds for TCP fallback if UDP is unanswered or truncated. Resolvers with three
 consecutive failures are removed for the rest of the scan, including wildcard
 checks and recursive depths. Successful responses reset the failure count before

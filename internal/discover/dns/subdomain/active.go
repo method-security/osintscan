@@ -305,7 +305,7 @@ func exchangeDNSWithFallbackContext(ctx context.Context, msg *dns.Msg, server st
 		return nil, ctx.Err()
 	}
 
-	tcpClient := &dns.Client{Net: "tcp", Timeout: 5 * time.Second}
+	tcpClient := &dns.Client{Net: "tcp", Timeout: resolverAttemptTimeout}
 	tcpResp, _, tcpErr := tcpClient.ExchangeContext(ctx, msg, server)
 	if tcpErr == nil {
 		return tcpResp, nil

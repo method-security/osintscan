@@ -12,8 +12,8 @@ import (
 )
 
 const (
-	resolverAttemptTimeout   = 5 * time.Second
-	resolverUDPTimeout       = 5 * time.Second
+	resolverAttemptTimeout   = 10 * time.Second
+	resolverUDPTimeout       = resolverAttemptTimeout
 	resolverExchangeTimeout  = 2 * resolverAttemptTimeout
 	resolverFailureThreshold = 3
 )
