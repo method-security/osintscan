@@ -247,6 +247,39 @@ func TestIncompleteDiscoveryRetainsEarlierFindings(t *testing.T) {
 	}
 }
 
+func TestNegativeAddressResponseResetsFailuresBeforeCNAMECheck(t *testing.T) {
+	first := startWildcardTestDNSServer(t, func(w dns.ResponseWriter, req *dns.Msg) {
+		if req.Question[0].Qtype == dns.TypeCNAME {
+			writeWildcardTestResponse(t, w, req, dns.RcodeServerFailure, nil)
+			return
+		}
+		writeWildcardTestResponse(t, w, req, dns.RcodeNameError, nil, wildcardTestSOA())
+	})
+	second := startWildcardTestDNSServer(t, func(w dns.ResponseWriter, req *dns.Msg) {
+		positiveDNSResponse(t, w, req)
+	})
+	ctx := withResolverHealth(context.Background())
+	for i := 0; i < resolverFailureThreshold-1; i++ {
+		failResolver(ctx, first, errors.New("earlier failure"))
+	}
+	addresses := []string{first, second}
+	if err := lookupWithFailover(ctx, "host.example.test", utils.GetResolvers(addresses, svc1log.FromContext(ctx)), addresses, 0); err != nil {
+		t.Fatalf("CNAME failure did not fail over: %v", err)
+	}
+	if !resolverAvailable(ctx, first) {
+		t.Fatal("valid address response did not interrupt the failure streak")
+	}
+	// The failed CNAME query starts a new streak after the valid NXDOMAIN.
+	failResolver(ctx, first, errors.New("next failure"))
+	if !resolverAvailable(ctx, first) {
+		t.Fatal("resolver was removed before three consecutive failures")
+	}
+	failResolver(ctx, first, errors.New("third failure"))
+	if resolverAvailable(ctx, first) {
+		t.Fatal("CNAME failure was not counted toward the new streak")
+	}
+}
+
 func TestRemovedResolverOnlyReturnsInNewScan(t *testing.T) {
 	var recovered atomic.Bool
 	var queries atomic.Int64
