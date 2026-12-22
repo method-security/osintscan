@@ -23,6 +23,107 @@ func positiveDNSResponse(t *testing.T, w dns.ResponseWriter, req *dns.Msg) {
 	writeWildcardTestResponse(t, w, req, dns.RcodeSuccess, answers)
 }
 
+func TestWildcardDegradedResolverRetiresAfterThreeProbes(t *testing.T) {
+	for _, withFallback := range []bool{false, true} {
+		t.Run(fmt.Sprintf("fallback=%t", withFallback), func(t *testing.T) {
+			var degradedQueries atomic.Int64
+			degraded := startWildcardTestDNSServer(t, func(w dns.ResponseWriter, req *dns.Msg) {
+				degradedQueries.Add(1)
+				if req.Question[0].Qtype == dns.TypeA {
+					writeWildcardTestResponse(t, w, req, dns.RcodeNameError, nil, wildcardTestSOA())
+					return
+				}
+				writeWildcardTestResponse(t, w, req, dns.RcodeServerFailure, nil)
+			})
+			ctx := withResolverHealth(context.Background())
+			resolvers := []string{degraded}
+			if withFallback {
+				resolvers = append(resolvers, startWildcardTestDNSServer(t, func(w dns.ResponseWriter, req *dns.Msg) {
+					writeWildcardTestResponse(t, w, req, dns.RcodeNameError, nil, wildcardTestSOA())
+				}))
+			}
+			// Reuse the scan context, as recursive wildcard checks do. The first
+			// two degraded probes retain the existing negative classification.
+			for i := 0; i < resolverFailureThreshold; i++ {
+				profile, err := detectWildcardDNSProfileWithResolvers(ctx, "example.test", 1, resolvers)
+				if !withFallback && i == resolverFailureThreshold-1 {
+					if err == nil || !strings.Contains(err.Error(), "no usable DNS resolvers") {
+						t.Fatalf("expected exhaustion on final probe, got %v", err)
+					}
+				} else if err != nil || profile.HasAddresses() || profile.HasCNAMETargets() {
+					t.Fatalf("unexpected negative probe result: %+v, %v", profile, err)
+				}
+			}
+			if resolverAvailable(ctx, degraded) {
+				t.Fatal("degraded resolver remained available after three failed probes")
+			}
+			before := degradedQueries.Load()
+			if before != 3*resolverFailureThreshold {
+				t.Fatalf("expected three record queries per probe, got %d", before)
+			}
+			_, err := detectWildcardDNSProfileWithResolvers(ctx, "example.test", 1, resolvers)
+			if withFallback && (err != nil || !resolverAvailable(ctx, resolvers[1])) {
+				t.Fatalf("healthy negative resolver was not preserved: %v", err)
+			}
+			if degradedQueries.Load() != before {
+				t.Fatal("removed resolver received another wildcard query")
+			}
+		})
+	}
+}
+
+func TestWildcardCleanProbeResetsDegradedFailureStreak(t *testing.T) {
+	var degraded atomic.Bool
+	degraded.Store(true)
+	resolver := startWildcardTestDNSServer(t, func(w dns.ResponseWriter, req *dns.Msg) {
+		if degraded.Load() && req.Question[0].Qtype != dns.TypeA {
+			writeWildcardTestResponse(t, w, req, dns.RcodeServerFailure, nil)
+			return
+		}
+		writeWildcardTestResponse(t, w, req, dns.RcodeNameError, nil, wildcardTestSOA())
+	})
+	ctx := withResolverHealth(context.Background())
+	for _, partial := range []bool{true, true, false, true, true} {
+		degraded.Store(partial)
+		if _, err := detectWildcardDNSProfileWithResolvers(ctx, "example.test", 1, []string{resolver}); err != nil {
+			t.Fatalf("clean negative did not reset failure streak: %v", err)
+		}
+	}
+	if !resolverAvailable(ctx, resolver) {
+		t.Fatal("resolver retired before three consecutive degraded probes")
+	}
+}
+
+func TestWildcardTimeoutsRetirePartiallyResponsiveResolver(t *testing.T) {
+	var queries atomic.Int64
+	var dropped atomic.Int64
+	partial := startWildcardTestDNSServer(t, func(w dns.ResponseWriter, req *dns.Msg) {
+		queries.Add(1)
+		if req.Question[0].Qtype == dns.TypeAAAA {
+			dropped.Add(1)
+			return // A real UDP timeout, followed by an unavailable TCP fallback.
+		}
+		writeWildcardTestResponse(t, w, req, dns.RcodeNameError, nil, wildcardTestSOA())
+	})
+	healthy := startWildcardTestDNSServer(t, func(w dns.ResponseWriter, req *dns.Msg) {
+		writeWildcardTestResponse(t, w, req, dns.RcodeNameError, nil, wildcardTestSOA())
+	})
+	ctx, cancel := context.WithTimeout(withResolverHealth(context.Background()), 90*time.Second)
+	defer cancel()
+	started := time.Now()
+	profile, err := detectWildcardDNSProfileWithResolvers(ctx, "example.test", 4, []string{partial, healthy})
+	if err != nil || profile.HasAddresses() || profile.HasCNAMETargets() {
+		t.Fatalf("healthy negative fallback did not complete wildcard detection: %+v, %v", profile, err)
+	}
+	if resolverAvailable(ctx, partial) || !resolverAvailable(ctx, healthy) {
+		t.Fatal("expected only the partially responsive resolver to be retired")
+	}
+	if dropped.Load() != 3 || queries.Load() != 9 {
+		t.Fatalf("expected exactly three partial probes and none on the fourth round; dropped=%d queries=%d", dropped.Load(), queries.Load())
+	}
+	t.Logf("four wildcard rounds completed in %s; partial resolver stopped after three timeouts", time.Since(started))
+}
+
 func TestResolverFailoverPreservesAnsweredFamilyAtDeadline(t *testing.T) {
 	for _, family := range []uint16{dns.TypeA, dns.TypeAAAA} {
 		t.Run(dns.TypeToString[family], func(t *testing.T) {

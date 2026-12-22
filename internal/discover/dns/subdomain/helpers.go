@@ -126,12 +126,14 @@ func detectWildcardDNSProfileWithResolvers(ctx context.Context, domain string, w
 			if ctx.Err() != nil {
 				return profile, ctx.Err()
 			}
-			if outcome.unknownDueOnlyToResolverFailure {
+			// Count a degraded probe once, even when another record supplied a
+			// valid negative answer. Such answers do not repair transport failures.
+			if outcome.unknownDueOnlyToResolverFailure || outcome.degradedByResolverFailures {
 				if probeErr == nil {
-					probeErr = fmt.Errorf("wildcard resolver unavailable")
+					probeErr = fmt.Errorf("wildcard resolver probe contained DNS failures")
 				}
 				failResolver(ctx, rawResolver, probeErr)
-			} else if !outcome.degradedByResolverFailures {
+			} else {
 				resolverSucceeded(ctx, rawResolver)
 			}
 			resolverOutcomes = append(resolverOutcomes, outcome)
@@ -199,6 +201,15 @@ func detectWildcardDNSProfileWithResolvers(ctx context.Context, domain string, w
 		}
 	}
 
+	// The final probe can retire the last resolver. Do not report success and
+	// start enumeration with an exhausted resolver pool.
+	usableResolver := false
+	for _, rawResolver := range rawResolvers {
+		usableResolver = usableResolver || resolverAvailable(ctx, rawResolver)
+	}
+	if !usableResolver {
+		return profile, fmt.Errorf("wildcard DNS detection inconclusive: no usable DNS resolvers")
+	}
 	if stats.negativeProbes > 0 && stats.unknownProbes == stats.failureOnlyUnknownProbes {
 		stats.degradedNegativeConsensus = stats.degradedNegativeConsensus || stats.unknownProbes > 0
 		stats.log(log, domain, "absent")
